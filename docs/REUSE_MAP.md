@@ -42,7 +42,7 @@ Python 3.14) прежней сборки. Исходных `.py` в постав
 |---|---|
 | `src/rawcon/core/light_scanner.py` | Стадия 1: обход с прунием по правилам, дерево каталогов с RAW (собственные/рекурсивные объём и счётчики), сводка по (камера → типы файлов, предварительные съёмки), без хэширования |
 | `src/rawcon/core/work_journal.py` | `.photon_work.sqlite`: журнал конверсии Стадии 1 `(rel,size,mtime_ns,profile)→DONE` и `move_plan` Стадии 2 `(plan_id,src,dst,kind,status)`; resume недоделанных планов без пересоздания SHOOT_ID |
-| `src/rawcon/services/conversion_service.py` | Стадия 1: выборочная конверсия в `<dir>/.photon_out/Img/`, resume по журналу, чистка `*.tmp`, телеметрия/прогресс через scheduler |
+| `src/rawcon/services/conversion_service.py` | Стадия 1: выборочная конверсия в `<dir>/Img/`, resume по журналу, чистка `*.tmp`, телеметрия/прогресс через scheduler |
 | `src/rawcon/services/organizer_service.py` | Стадия 2: построение плана Год/Месяц/Съёмка (Оригиналы/ строго RAW — решение пользователя; Img/ — конвертированные + камерные JPG), запись плана до перемещений, `os.replace` только внутри тома, доигрывание PENDING |
 | `src/rawcon/services/assembler_service.py` | Стадия 3: сборка портативного узла `PHOTON/` (только Img в `PHOTO/` — решение пользователя), идемпотентная регистрация в общей БД по SHA/fast-lookup, копирование деривативов через tmp+verify+replace |
 | `src/rawcon/ui/wizard.py` | Новый 3-шаговый мастер вместо 5 вкладок |
@@ -55,7 +55,7 @@ Python 3.14) прежней сборки. Исходных `.py` в постав
 | `photon/core/scanner.py` (M1, только ARW) | Заменён лёгким сканером с полным списком RAW |
 | `photon/services/import_service.py` (M1) | Дублировал M2-путь; его сессии/транзакции живут в `sessions`+`assembler` |
 | `photon/ui/import_view.py` | Вкладка старого импорта; заменена Стадиями 1–3 мастера |
-| `photon/ui/quick_compress_dialog.py` | Поглощён Стадией 1 (та же конверсия, но с журналом и выходом в `.photon_out`) |
+| `photon/ui/quick_compress_dialog.py` | Поглощён Стадией 1 (та же конверсия, но с журналом и выходом в `Img/`) |
 | `photon/engines/gpu_engine.py` | Мёртв без CuPy в поставке; концепт требует выкинуть. Точка расширения для GPU-nvJPEG при желании — отдельно |
 | `photon/services/rename_service.py` | Заглушка dry-run; заменён `organizer_service` с реальным (но только внутритомовым) переносом |
 | `photon/core/journal.py` (`operation_journal`) | Заменён рабочим журналом Стадий 1–2; в главной БД остался только `import_jobs` как часть схемы v3 |

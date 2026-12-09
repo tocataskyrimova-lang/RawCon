@@ -13,6 +13,7 @@ no .xmp sidecars and no CaptureOne artefacts are moved.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import uuid
@@ -23,14 +24,14 @@ from typing import Callable, Optional
 from ..core.archive_tree import organized_session_rel_dir
 from ..core.associations import associate
 from ..core.discovery import PHOTO_RASTER_EXTS, RAW_EXTS, DiscoveryRules, extract_frame_number
-from ..core.identity import compute_sha256, make_photo_id
-from ..core.light_scanner import SKIP_DIR_NAMES, _is_reparse_point
+from ..core.identity import make_photo_id_from_stat, stat_digest
+from ..core.light_scanner import _is_reparse_point, is_organized_img_dir
 from ..core.metadata import extract_metadata
-from ..core.sessions import allocate_session_id, plan_sessions
+from ..core.sessions import plan_sessions
 from ..core.work_journal import WorkJournal, work_journal_path
 
 _CONVERTED_EXTS = (".jxl", ".jpg", ".jpeg", ".avif", ".tif", ".tiff", ".png")
-_SHOOT_RE = re.compile(r"(SHOOT_[0-9A-F]+)")
+_SHOOT_RE = re.compile(r"(SHOOT_[A-Za-z0-9_]+)")
 
 
 @dataclass
@@ -95,7 +96,6 @@ class OrganizerService:
 
     def _converted_for(self, src: Path) -> Optional[Path]:
         dirs = [
-            src.parent / ".photon_out" / "Img",
             src.parent / "Img",
         ]
         if src.parent.name == "Оригиналы":
@@ -122,7 +122,11 @@ class OrganizerService:
             dpath = Path(dirpath)
             kept = []
             for d in sorted(dirs):
-                if d.lower() in SKIP_DIR_NAMES or d.lower() in self.rules.excluded_dirs:
+                if d.lower() in {".photon_out", ".photon"} or d.lower() in self.rules.excluded_dirs:
+                    continue
+                # Stage-1 output Img/ is not an originals source, unless it is
+                # already an organized <shoot>/Img (sibling Оригиналы/).
+                if d.lower() == "img" and not is_organized_img_dir(dpath / d):
                     continue
                 if _is_reparse_point(dpath / d):
                     continue
@@ -146,19 +150,25 @@ class OrganizerService:
                     continue
                 if is_raster and not (meta.camera_make or meta.camera_model):
                     continue
-                sha = compute_sha256(fpath)
+                # Fast identity WITHOUT reading the file body:
+                # (relative_path, size, mtime_ns) -> blake2b stat digest.
+                try:
+                    rel_path = fpath.resolve().relative_to(self.source_root).as_posix()
+                except ValueError:
+                    rel_path = fpath.name
                 kind = "RAW" if is_raw else "JPG"
                 out.append(
                     {
                         "path": fpath,
+                        "rel_path": rel_path,
                         "filename": fname,
                         "ext": ext,
                         "kind": kind,
                         "classification": "CAMERA_RAW" if is_raw else "CAMERA_JPEG",
                         "size": st.st_size,
                         "mtime_ns": st.st_mtime_ns,
-                        "sha256": sha,
-                        "photo_id": make_photo_id(sha),
+                        "identity_key": stat_digest(rel_path, st.st_size, st.st_mtime_ns),
+                        "photo_id": make_photo_id_from_stat(rel_path, st.st_size, st.st_mtime_ns),
                         "capture_time": meta.capture_time,
                         "camera_make": meta.camera_make,
                         "camera_model": meta.camera_model,
@@ -191,6 +201,23 @@ class OrganizerService:
                     taken.add(m.group(1).removeprefix("SHOOT_"))
         return taken
 
+    @staticmethod
+    def _allocate_shoot_id(first: dict, taken: set[str]) -> str:
+        """SHOOT_<YYYYMMDD>_<HHMM>_<4hex>; seed = camera_model|capture|stem."""
+        ct = str(first.get("capture_time") or "")
+        yyyymmdd = ct[:10].replace("-", "") or "00000000"
+        hhmm = ct[11:16].replace(":", "") or "0000"
+        seed = f"{first.get('camera_model') or ''}|{ct}|{Path(str(first.get('filename', ''))).stem}"
+        hex4 = hashlib.blake2b(seed.encode("utf-8"), digest_size=2).hexdigest().upper()
+        base = f"SHOOT_{yyyymmdd}_{hhmm}_{hex4}"
+        sid = base
+        n = 2
+        while sid in taken:
+            sid = f"{base}_{n}"
+            n += 1
+        taken.add(sid)
+        return sid
+
     def build_plan(self, plan_id: Optional[str] = None, persist: bool = True) -> OrganizePlan:
         candidates = self.collect()
         associations = associate(candidates)
@@ -217,7 +244,7 @@ class OrganizerService:
             units.append(
                 {
                     "photo_id": c["photo_id"],
-                    "sha256": c["sha256"],
+                    "identity_key": c["identity_key"],
                     "capture_time": c.get("capture_time"),
                     "raw": c,
                     "jpgs": paired,
@@ -228,7 +255,7 @@ class OrganizerService:
                 units.append(
                     {
                         "photo_id": c["photo_id"],
-                        "sha256": c["sha256"],
+                        "identity_key": c["identity_key"],
                         "capture_time": c.get("capture_time"),
                         "raw": None,
                         "jpgs": [c],
@@ -253,20 +280,20 @@ class OrganizerService:
         used_converted_srcs: set[str] = set()
         for cluster in plan["clusters"]:
             cl_units = cluster["photos"]
-            # Fingerprint over photo-level list (every original in the cluster,
-            # paired JPGs included) so the DB session id derived by the
-            # assembler (SessionEngine.assign_batch is photo-level) matches
-            # the folder SHOOT id chosen here.
+            # SHOOT id from the earliest member photo's stat seed — no content
+            # hashing: SHOOT_<YYYYMMDD>_<HHMM>_<4hex of blake2b(seed)>.
             member_photos = []
             for u in cl_units:
                 if u.get("raw") is not None:
                     member_photos.append(u["raw"])
                 member_photos.extend(u.get("jpgs", []))
-            member_photos.sort(key=lambda c: (c.get("capture_time") or "9999-99-99 99:99:99", c.get("sha256") or ""))
-            first_sha = member_photos[0]["sha256"]
-            last_sha = member_photos[-1]["sha256"]
-            sid, _short, _fp = allocate_session_id(first_sha, last_sha, taken)
-            taken.add(sid)
+            member_photos.sort(
+                key=lambda c: (
+                    c.get("capture_time") or "9999-99-99 99:99:99",
+                    c.get("identity_key") or c.get("photo_id") or "",
+                )
+            )
+            sid = self._allocate_shoot_id(member_photos[0], taken)
             rel_dir = organized_session_rel_dir(cluster.get("started_at"), sid)
             shoot = ShootPlan(
                 session_id=sid,
@@ -286,7 +313,7 @@ class OrganizerService:
                         items.append(OrganizeItem(src=src, dst=dst, kind="raw"))
                     conv = raw.get("converted_path")
                     if conv is not None and str(Path(conv).resolve()) not in used_converted_srcs:
-                        # Paired RAW+JPG share one .photon_out stem output;
+                        # Paired RAW+JPG share one Img/ stem output;
                         # move it exactly once (for the frame, via the RAW).
                         used_converted_srcs.add(str(Path(conv).resolve()))
                         dst_img = unique_dst(base / "Img" / Path(conv).name)

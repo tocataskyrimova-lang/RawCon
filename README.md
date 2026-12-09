@@ -5,9 +5,9 @@
 `docs/REUSE_MAP.md`, исходный концепт — `RawCon_концепт.md`).
 
 ```text
-Стадия 1  Диск → лёгкий скан (без SHA) + выборочная конверсия в <dir>/.photon_out/Img/
+Стадия 1  Диск → лёгкий скан (без SHA) + выборочная конверсия в <dir>/Img/
 Стадия 2  (опционально) Наведение порядка: Год/Месяц/Съёмка/Оригиналы|Img, os.replace по журналу
-Стадия 3  Сборка портативного узла PHOTON/ с общей photon.db; в PHOTO/ — только Img
+Стадия 3  Сборка портативного узла RawCon/ с общей photon.db; в PHOTO/ — только Img
 ```
 
 ## Запуск
@@ -31,8 +31,25 @@ python app.py cli scan  --source D:\2026
 python app.py cli convert --source D:\2026 --dir 2026\Отпуск --profile BALANCED
 python app.py cli organize --source D:\2026 --gap-minutes 90
 python app.py cli organize-resume --source D:\2026
-python app.py cli assemble --source D:\2026 --target E:\PHOTON
+python app.py cli assemble --source D:\2026 --target E:\RawCon
 ```
+
+## Нативный бинарь на Rust (без Python)
+
+`rust/` — тот же конвейер Стадий 1–3 одним самодостаточным `rawcon.exe`
+(~3,3 МБ, Python для запуска не нужен):
+
+```powershell
+cd rust
+cargo build --release     # -> target\release\rawcon.exe
+cargo test --release
+target\release\rawcon.exe scan --source D:\2026
+target\release\rawcon.exe assemble --source D:\2026 --target E:\RawCon --deploy
+```
+
+Ограничения Rust v1 (CLI без GUI, JPEG-профили, RAW из embedded JPEG,
+без JXL/AVIF-энкода) — см. `rust/README.md`. Python-версия собирается
+автономным `.\build_exe.ps1` (`dist\RawCon\RawCon.exe` + `runtime\`).
 
 ## Тесты
 

@@ -10,7 +10,7 @@ from rawcon.core.work_journal import WorkJournal
 
 class TestWorkJournal(unittest.TestCase):
     def test_conversion_done_key(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             j = WorkJournal(Path(td) / ".photon_work.sqlite")
             self.assertIsNone(j.is_conversion_done("a/b.jpg", 100, 5, "BALANCED|q=85"))
             j.mark_conversion_done("a/b.jpg", 100, 5, "BALANCED|q=85", "a/.photon_out/Img/b.jxl", "abc")
@@ -21,7 +21,7 @@ class TestWorkJournal(unittest.TestCase):
             self.assertIsNone(j.is_conversion_done("a/b.jpg", 100, 6, "BALANCED|q=85"))
 
     def test_move_plan_persist_and_resume(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             j = WorkJournal(Path(td) / ".photon_work.sqlite")
             plan_id = j.new_plan_id()
             j.create_move_plan(plan_id, [("s1", "d1", "raw"), ("s2", "d2", "img")])

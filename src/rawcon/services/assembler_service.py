@@ -1,8 +1,8 @@
-"""Stage-3 assembler: build the portable PHOTON node on a target disk.
+"""Stage-3 assembler: build the portable RawCon node on a target disk.
 
 Collects ready files (organized Год/Месяц/Съёмка trees and as-is trees
-with ``.photon_out/Img`` conversions), registers originals in the central
-``.photon/photon.db`` by SHA-256 (idempotent, fast-location lookup), copies
+with ``Img/`` conversions), registers originals in the central
+``.photon/photon.db`` by fast stat identity (volume+relative path+size+mtime), copies
 only the compact Img derivatives into the central ``PHOTO/`` tree, and links
 RAW+JPEG pairs into single frames/sessions.
 
@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -26,14 +27,15 @@ from ..core.database import ArchiveDatabase, utc_now
 from ..core.discovery import PHOTO_RASTER_EXTS, RAW_EXTS, DiscoveryRules, extract_frame_number
 from ..core.identity import (
     PhotoIdentityEngine,
-    compute_sha256,
     make_asset_id,
     make_frame_id,
-    make_photo_id,
+    make_photo_id_from_stat,
+    stat_digest,
 )
 from ..core.integrity import verify_derivative_file
-from ..core.light_scanner import SKIP_DIR_NAMES, _is_reparse_point
+from ..core.light_scanner import _is_reparse_point, is_organized_img_dir
 from ..core.metadata import extract_metadata
+from ..core.portable import is_frozen
 from ..core.resolver import BLOCKED_VOLUME_STATUSES, OriginalResolver
 from ..core.sessions import SessionEngine
 from ..core.volume_registry import VolumeRegistry, inspect_path_volume
@@ -59,7 +61,7 @@ class AssemblerService:
     # -- collection -----------------------------------------------------------
 
     def _converted_for(self, src: Path) -> Optional[Path]:
-        dirs = [src.parent / ".photon_out" / "Img", src.parent / "Img"]
+        dirs = [src.parent / "Img"]
         if src.parent.name == "Оригиналы":
             dirs.append(src.parent.parent / "Img")
         for d in dirs:
@@ -110,7 +112,12 @@ class AssemblerService:
             kept = []
             for d in sorted(dirs):
                 cand = dpath / d
-                if d.lower() in SKIP_DIR_NAMES or d.lower() in self.rules.excluded_dirs:
+                if d.lower() in {".photon_out", ".photon"} or d.lower() in self.rules.excluded_dirs:
+                    continue
+                # Stage-1 output Img/ holds derivatives, not originals — unless
+                # it is an organized <shoot>/Img (sibling Оригиналы/ exists),
+                # where camera JPG originals legitimately live.
+                if d.lower() == "img" and not is_organized_img_dir(cand):
                     continue
                 if _is_reparse_point(cand):
                     continue
@@ -159,6 +166,40 @@ class AssemblerService:
                 )
         return out
 
+    # -- portable deployment ----------------------------------------------------
+
+    def deploy_portable(self, target_root: Path) -> bool:
+        """Copy the frozen RawCon.exe + runtime/ next to the assembled node.
+
+        No-op (returns False) when not frozen or when the exe already lives
+        in ``target_root``. Individual artefacts already present at the
+        destination are skipped. Returns True when anything was copied.
+        """
+        if not is_frozen():
+            return False
+        target = Path(target_root).resolve()
+        exe_src = Path(sys.executable).resolve()
+        src_dir = exe_src.parent
+        if src_dir.name.lower() == "runtime":
+            runtime_src = src_dir
+        else:
+            runtime_src = src_dir / "runtime"
+        target.mkdir(parents=True, exist_ok=True)
+        copied = False
+        exe_dst = target / exe_src.name
+        if exe_dst.resolve() != exe_src.resolve() and not exe_dst.exists():
+            shutil.copy2(exe_src, exe_dst)
+            copied = True
+        runtime_dst = target / "runtime"
+        if (
+            runtime_src.is_dir()
+            and runtime_dst.resolve() != runtime_src.resolve()
+            and not runtime_dst.exists()
+        ):
+            shutil.copytree(runtime_src, runtime_dst)
+            copied = True
+        return copied
+
     # -- main entry -------------------------------------------------------------
 
     def assemble(
@@ -168,6 +209,7 @@ class AssemblerService:
         profile_id: str = "BALANCED",
         convert_missing: bool = False,
         progress_cb: Optional[Callable[[dict], None]] = None,
+        deploy: bool = False,
     ) -> dict:
         t0 = time.perf_counter()
         source_root = Path(source_root).resolve()
@@ -204,26 +246,21 @@ class AssemblerService:
                     if c.get("converted_path") is None:
                         c["converted_path"] = self._converted_for(c["path"])
 
-        # Identity: fast location lookup first, full SHA otherwise.
+        # Fast identity ONLY by (volume_id, relative_path, size, mtime_ns):
+        # no file-body hashing anywhere in the pipeline (RawCon brief Task 1).
+        # The legacy NOT NULL photos.sha256 column stores the blake2b stat
+        # digest (64 hex chars) as the identity digest.
         for c in candidates:
             try:
                 c["volume_rel"] = resolver.to_volume_relative(mount_point, c["path"])
             except ValueError:
                 c["volume_rel"] = c["path"].relative_to(source_root).as_posix()
+            c["identity_digest"] = stat_digest(c["volume_rel"], c["size"], c["mtime_ns"])
             fast_pid = identity.fast_lookup_location(volume_id, c["volume_rel"], c["size"], c["mtime_ns"])
-            sha = None
             if fast_pid:
-                with db.transaction() as conn:
-                    row = conn.execute(
-                        "SELECT sha256 FROM photos WHERE photo_id = ?", (fast_pid,)
-                    ).fetchone()
-                if row:
-                    sha = row["sha256"]
-                    c["photo_id"] = fast_pid
-            if sha is None:
-                sha = compute_sha256(c["path"])
-                c["photo_id"] = identity.find_photo_by_sha256(sha) or make_photo_id(sha)
-            c["sha256"] = sha
+                c["photo_id"] = fast_pid
+            else:
+                c["photo_id"] = make_photo_id_from_stat(c["volume_rel"], c["size"], c["mtime_ns"])
 
         associations = associate(candidates)
         paired_raw_by_jpeg: dict[str, str] = {
@@ -257,7 +294,7 @@ class AssemblerService:
                 frame_seed_pid = paired_raw_by_jpeg.get(pid, pid)
                 fid = make_frame_id(frame_seed_pid)
                 role = c["classification"]
-                aid = make_asset_id(c["sha256"], role)
+                aid = make_asset_id(c["identity_digest"], role)
                 conn.execute(
                     "INSERT OR IGNORE INTO frames (frame_id, capture_time, camera_model, camera_serial, frame_number, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                     (fid, c.get("capture_time"), c.get("camera_model"), c.get("camera_serial"), c.get("frame_number"), now),
@@ -266,7 +303,7 @@ class AssemblerService:
                     "INSERT OR IGNORE INTO assets (asset_id, frame_id, photo_id, asset_role, format, sha256, file_size, is_derivative, relative_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
                     (
                         aid, fid, pid, role, c["ext"].lstrip(".").upper(),
-                        c["sha256"], c["size"], c["volume_rel"], now,
+                        c["identity_digest"], c["size"], c["volume_rel"], now,
                     ),
                 )
                 exists_photo = conn.execute(
@@ -281,7 +318,7 @@ class AssemblerService:
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            pid, c["sha256"], c["size"], c.get("capture_time"),
+                            pid, c["identity_digest"], c["size"], c.get("capture_time"),
                             c.get("capture_time_source") or "UNKNOWN_DATE",
                             c.get("capture_time_confidence") or "NONE",
                             c.get("camera_make"), c.get("camera_model"), c.get("camera_serial"),
@@ -291,7 +328,7 @@ class AssemblerService:
                     )
                     seen_new_pids.add(pid)
                     photos_for_sessions.append(
-                        {"photo_id": pid, "sha256": c["sha256"], "capture_time": c.get("capture_time")}
+                        {"photo_id": pid, "sha256": c["identity_digest"], "capture_time": c.get("capture_time")}
                     )
                     stats["photos_new"] += 1
                 elif exists_photo is not None:
@@ -349,7 +386,7 @@ class AssemblerService:
             done += 1
             # Paired RAW never gets its own derivative: the author's JPG
             # (verbatim or converted) already represents this frame. Checked
-            # before the converted-file branch so a stem-shared .photon_out
+            # before the converted-file branch so a stem-shared Img/
             # output cannot resurrect a duplicate RAW derivative.
             if c["kind"] == "RAW" and pid in paired_raws:
                 stats["derivatives_skipped"] += 1
@@ -397,16 +434,28 @@ class AssemblerService:
                     continue
                 prow = dict(prow)
                 touched_sessions.add(prow["session_id"])
-                deriv_sha = compute_sha256(Path(deriv_src))
+                # Derivative identity by stat only — never by reading the body.
+                deriv_path = Path(deriv_src)
+                try:
+                    deriv_rel = deriv_path.resolve().relative_to(source_root).as_posix()
+                except ValueError:
+                    deriv_rel = deriv_path.name
+                _dst = deriv_path.stat()
+                deriv_digest = stat_digest(deriv_rel, _dst.st_size, _dst.st_mtime_ns)
 
                 with db.transaction() as conn:
                     existing_deriv = conn.execute(
                         "SELECT relative_path FROM derivatives WHERE photo_id = ? AND profile_id = ?",
                         (pid, deriv_profile),
                     ).fetchone()
+                restore_rel: Optional[str] = None
                 if existing_deriv is not None:
-                    stats["derivatives_registered_existing"] += 1
-                    continue
+                    if (target_root / existing_deriv["relative_path"]).exists():
+                        # Row AND file already present: idempotent skip.
+                        stats["derivatives_registered_existing"] += 1
+                        continue
+                    # Row present but file missing: restore to the same path.
+                    restore_rel = existing_deriv["relative_path"]
 
                 # Guarantee the FK target profile row exists.
                 with db.transaction() as conn:
@@ -419,7 +468,7 @@ class AssemblerService:
                         (deriv_profile, deriv_profile, deriv_fmt),
                     )
 
-                target_rel = tree.build_derivative_rel_path(
+                target_rel = restore_rel or tree.build_derivative_rel_path(
                     prow["relative_dir"], prow["short_id"], prow.get("capture_time"),
                     int(prow.get("frame_seq") or 0), out_ext,
                 )
@@ -428,13 +477,9 @@ class AssemblerService:
                 tmp_file = tmp_root / f"{uuid.uuid4().hex}.tmp"
                 try:
                     shutil.copy2(deriv_src, tmp_file)
-                    ok, info = verify_derivative_file(
-                        tmp_file, expected_sha256=deriv_sha if verbatim else None
-                    )
+                    ok, info = verify_derivative_file(tmp_file)
                     if not ok:
                         raise RuntimeError(f"Derivative verification failed: {info}")
-                    if not verbatim and info.get("sha256") != deriv_sha:
-                        raise RuntimeError("Derivative SHA mismatch after copy")
                     os.replace(tmp_file, target_file)
                 finally:
                     try:
@@ -448,21 +493,39 @@ class AssemblerService:
                     else f"COMPACT_{deriv_fmt}"
                 )
                 with db.transaction() as conn:
-                    conn.execute(
-                        """
-                        INSERT INTO derivatives
-                        (photo_id, profile_id, relative_path, format, width, height, file_size, sha256, has_exif, has_icc, verified_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            pid, deriv_profile, target_rel, deriv_fmt,
-                            int(info.get("width", 0)), int(info.get("height", 0)),
-                            int(info.get("file_size", deriv_src.stat().st_size)),
-                            info.get("sha256", deriv_sha),
-                            int(bool(info.get("has_exif", True))),
-                            int(bool(info.get("has_icc", True))), utc_now(),
-                        ),
-                    )
+                    if restore_rel is not None:
+                        conn.execute(
+                            """
+                            UPDATE derivatives
+                            SET width = ?, height = ?, file_size = ?, sha256 = ?,
+                                has_exif = ?, has_icc = ?, verified_at = ?
+                            WHERE photo_id = ? AND profile_id = ?
+                            """,
+                            (
+                                int(info.get("width", 0)), int(info.get("height", 0)),
+                                int(info.get("file_size", deriv_src.stat().st_size)),
+                                deriv_digest,
+                                int(bool(info.get("has_exif", True))),
+                                int(bool(info.get("has_icc", True))), utc_now(),
+                                pid, deriv_profile,
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO derivatives
+                            (photo_id, profile_id, relative_path, format, width, height, file_size, sha256, has_exif, has_icc, verified_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                pid, deriv_profile, target_rel, deriv_fmt,
+                                int(info.get("width", 0)), int(info.get("height", 0)),
+                                int(info.get("file_size", deriv_src.stat().st_size)),
+                                deriv_digest,
+                                int(bool(info.get("has_exif", True))),
+                                int(bool(info.get("has_icc", True))), utc_now(),
+                            ),
+                        )
                     if prow.get("frame_id"):
                         conn.execute(
                             """
@@ -471,9 +534,9 @@ class AssemblerService:
                             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                             """,
                             (
-                                make_asset_id(info.get("sha256", deriv_sha), asset_role),
+                                make_asset_id(deriv_digest, asset_role),
                                 prow["frame_id"], pid, asset_role, deriv_fmt,
-                                info.get("sha256", deriv_sha),
+                                deriv_digest,
                                 int(info.get("file_size", 0)), target_rel, utc_now(),
                             ),
                         )
@@ -539,6 +602,7 @@ class AssemblerService:
             )
         db.close()
 
+        stats["deployed_portable"] = self.deploy_portable(target_root) if deploy else False
         stats["target_root"] = str(target_root)
         stats["profile_id"] = profile_id
         stats["sessions_created"] = sess_res.get("created_sessions", [])

@@ -7,11 +7,14 @@ __pycache__/
 venv/
 dist/
 build/
+rust/target/
+/rawcon.exe
 *.egg-info/
 
 # RawCon runtime artefacts (never commit archive data)
 .photon/
 .photon_out/
+/Img/
 .photon_work.sqlite
 *.db
 *.db-wal

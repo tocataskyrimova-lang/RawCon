@@ -1,7 +1,7 @@
 """Stage-1 selective conversion service.
 
 Rebuilt from the QuickCompress/Publisher logic of PHOTON ARCHIVE with the
-RawCon changes: outputs land in ``<source_dir>/.photon_out/Img/`` next to the
+RawCon changes: outputs land in ``<source_dir>/Img/`` next to the
 originals, resume is driven by the local work journal (not by file
 existence alone), writes are atomic (tmp → verify → os.replace), and the
 raster path now applies EXIF orientation + ICC→sRGB conversion.
@@ -118,7 +118,7 @@ class ConversionStats:
 
 
 class ConversionService:
-    """Batch-converts selected files into ``.photon_out/Img/`` next to originals."""
+    """Batch-converts selected files into ``Img/`` next to originals."""
 
     def __init__(self, source_root: Path, journal: Optional[WorkJournal] = None):
         self.source_root = Path(source_root).resolve()
@@ -130,7 +130,7 @@ class ConversionService:
 
     @staticmethod
     def out_dir_for(src_file: Path) -> Path:
-        return Path(src_file).parent / ".photon_out" / "Img"
+        return Path(src_file).parent / "Img"
 
     @staticmethod
     def make_spec(profile_id: str, quality: Optional[int] = None, long_edge_px: Optional[int] = None) -> ProfileSpec:

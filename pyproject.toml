@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ui = ["PySide6>=6.6"]
+ui = ["PySide6-Essentials>=6.6"]
 raw = ["rawpy>=0.18", "exifread>=3.0", "piexif>=1.1"]
 jxl = ["pillow-jxl-plugin>=1.3"]
 avif = ["pillow-avif-plugin>=1.4"]

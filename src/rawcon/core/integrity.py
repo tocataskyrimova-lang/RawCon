@@ -12,28 +12,41 @@ from pathlib import Path
 
 
 def verify_derivative_file(
-    path: Path, expected_sha256: str | None = None
+    path: Path,
+    expected_sha256: str | None = None,
+    compute_hash: bool = False,
 ) -> tuple[bool, dict]:
-    """Fully decode derivative image and inspect dimensions, EXIF, ICC, and SHA-256."""
+    """Fully decode derivative image and inspect dimensions, EXIF and ICC.
+
+    Fast identity (RawCon brief Task 1): by default the file body is NOT
+    read for hashing — only existence, non-zero size (stat) and a full
+    Pillow decode are checked. Pass ``compute_hash=True`` (optionally with
+    ``expected_sha256``) to additionally compute and compare the digest.
+    """
     p = Path(path)
     if not p.exists():
         return False, {"error": "file_missing"}
-    # Streamed hash (original read the whole file into memory; digest is identical).
-    h = hashlib.sha256()
-    size = 0
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            size += len(chunk)
-            h.update(chunk)
-    sha = h.hexdigest()
-    info: dict = {"file_size": size, "sha256": sha}
-    if expected_sha256 is not None and sha.lower() != str(expected_sha256).lower():
-        return False, {
-            **info,
-            "error": "sha256_mismatch",
-            "expected": expected_sha256,
-            "actual": sha,
-        }
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return False, {"error": "file_missing"}
+    if size == 0:
+        return False, {"error": "empty_file", "file_size": 0}
+    info: dict = {"file_size": size, "sha256": None}
+    if compute_hash:
+        h = hashlib.sha256()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        sha = h.hexdigest()
+        info["sha256"] = sha
+        if expected_sha256 is not None and sha.lower() != str(expected_sha256).lower():
+            return False, {
+                **info,
+                "error": "sha256_mismatch",
+                "expected": expected_sha256,
+                "actual": sha,
+            }
     try:
         from PIL import Image
 

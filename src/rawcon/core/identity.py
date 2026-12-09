@@ -58,6 +58,22 @@ def make_asset_id(sha256_hex: str, role: str) -> str:
     return "AST_" + hashlib.sha256(payload).hexdigest()[:16].upper()
 
 
+def stat_digest(relative_path: str, file_size: int, mtime_ns: int) -> str:
+    """Fast stat identity digest (no file-body reading).
+
+    RawCon pipeline identity is ``(relative_path, size, mtime_ns)`` hashed
+    with blake2b — deliberately NOT a content hash: Stage 1-3 must stay fast
+    on HDDs. Returns 64 hex chars (same shape as a SHA-256 hexdigest, so it
+    fits the legacy ``photos.sha256`` column).
+    """
+    payload = f"{relative_path}|{file_size}|{mtime_ns}".encode("utf-8")
+    return hashlib.blake2b(payload, digest_size=32).hexdigest()
+
+
+def make_photo_id_from_stat(relative_path: str, file_size: int, mtime_ns: int) -> str:
+    return "PHO_" + stat_digest(relative_path, file_size, mtime_ns)[:16].upper()
+
+
 class PhotoIdentityEngine:
     """Resolves unique Photo ID by SHA-256 and tracks all original locations."""
 

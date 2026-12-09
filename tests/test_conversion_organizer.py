@@ -14,15 +14,15 @@ from rawcon.services.organizer_service import OrganizerService
 
 
 class TestConversionResume(unittest.TestCase):
-    def test_convert_jpg_to_photon_out_and_skip_second_run(self):
-        with tempfile.TemporaryDirectory() as td:
+    def test_convert_jpg_to_img_and_skip_second_run(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             root = Path(td) / "src"
             jpg = make_jpg(root / "a" / "IMG001.jpg")
             svc = ConversionService(root)
             stats1 = svc.convert_files([jpg], profile_id="UNIVERSAL")
             self.assertEqual(stats1["converted"], 1, stats1)
             self.assertEqual(stats1["errors"], 0, stats1)
-            out = root / "a" / ".photon_out" / "Img" / "IMG001.jpg"
+            out = root / "a" / "Img" / "IMG001.jpg"
             self.assertTrue(out.exists())
             self.assertGreater(out.stat().st_size, 0)
 
@@ -34,7 +34,7 @@ class TestConversionResume(unittest.TestCase):
 
 class TestOrganizerResume(unittest.TestCase):
     def test_plan_persisted_and_resumed_with_same_shoot_ids(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             root = Path(td) / "src"
             t10 = datetime(2026, 1, 15, 10, 0)
             t1030 = datetime(2026, 1, 15, 10, 30)
@@ -47,6 +47,9 @@ class TestOrganizerResume(unittest.TestCase):
             svc = OrganizerService(root, gap_minutes=90)
             plan = svc.build_plan()
             self.assertEqual(len(plan.shoots), 2, plan.to_dict())
+            for shoot in plan.shoots:
+                # SHOOT_<YYYYMMDD>_<HHMM>_<4hex> — no content hashing involved
+                self.assertRegex(shoot.session_id, r"^SHOOT_\d{8}_\d{4}_[0-9A-F]{4}$")
             planned_dsts = {str(i.dst) for i in plan.items}
             self.assertGreater(len(plan.items), 0)
 

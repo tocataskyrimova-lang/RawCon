@@ -25,7 +25,15 @@ from .metadata import extract_metadata
 from .sessions import _parse_dt
 
 FILE_ATTRIBUTE_REPARSE_POINT = 1024
-SKIP_DIR_NAMES = {".photon_out", ".photon"}
+# "img" is pruned on Stage 1 so already-converted outputs in <dir>/Img/
+# are never rescanned as inputs (RawCon brief Task 2.4).
+SKIP_DIR_NAMES = {".photon_out", ".photon", "img"}
+
+
+def is_organized_img_dir(img_dir: Path) -> bool:
+    """True for an organized ``<shoot>/Img`` dir (sibling ``Оригиналы/`` exists)."""
+    p = Path(img_dir)
+    return p.name.lower() == "img" and (p.parent / "Оригиналы").exists()
 
 
 def _is_reparse_point(path: Path) -> bool:
@@ -57,7 +65,7 @@ class LightFile:
 class CameraSummary:
     make: str
     model: str
-    counts: dict = field(default_factory=lambda: {"RAW": 0, "JPG": 0})
+    counts: dict = field(default_factory=lambda: {"ARW": 0, "CR2": 0, "OTHER_RAW": 0, "JPG": 0})
     shoots_estimate: int = 0
 
 
@@ -224,7 +232,11 @@ def scan_light(
             key = ((lf.camera_make or "").strip(), (lf.camera_model or "").strip())
             if key != ("", ""):
                 cs = result.cameras.setdefault(key, CameraSummary(make=key[0], model=key[1]))
-                cs.counts[lf.kind] = cs.counts.get(lf.kind, 0) + 1
+                if lf.kind == "RAW":
+                    bucket = "ARW" if lf.ext == ".arw" else "CR2" if lf.ext == ".cr2" else "OTHER_RAW"
+                else:
+                    bucket = "JPG"
+                cs.counts[bucket] = cs.counts.get(bucket, 0) + 1
                 if lf.capture_time:
                     cam_times.setdefault(key, []).append(lf.capture_time)
 

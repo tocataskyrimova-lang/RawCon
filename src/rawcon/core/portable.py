@@ -32,10 +32,10 @@ def resolve_archive_root(explicit_root: Optional[Path] = None) -> Path:
         if exe_dir.name.lower() == "runtime":
             return exe_dir.parent
         return exe_dir
-    env_root = os.environ.get("PHOTON_ARCHIVE_ROOT")
+    env_root = os.environ.get("RAWCON_ARCHIVE_ROOT") or os.environ.get("PHOTON_ARCHIVE_ROOT")
     if env_root:
         return Path(env_root).resolve()
-    return Path(r"C:\PHOTON_ARCHIVE\archive_test").resolve()
+    return Path(r"C:\RawCon\archive_test").resolve()
 
 
 def resolve_config_dir(archive_root: Path) -> Path:

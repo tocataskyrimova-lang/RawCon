@@ -74,7 +74,11 @@ def plan_sessions(
         key=lambda x: x.get("started_at") or "",
     )
     sorted_photos = sorted(
-        photos, key=lambda p: (p.get("capture_time") or "9999-99-99 99:99:99", p.get("sha256") or "")
+        photos,
+        key=lambda p: (
+            p.get("capture_time") or "9999-99-99 99:99:99",
+            p.get("sha256") or p.get("identity_key") or p.get("photo_id") or "",
+        ),
     )
     dated = [p for p in sorted_photos if _parse_dt(p.get("capture_time"))]
     undated = [p for p in sorted_photos if not _parse_dt(p.get("capture_time"))]

@@ -1,0 +1,261 @@
+//! RawCon native binary (no Python): Stage 1-3 pipeline CLI.
+//!
+//! Subcommands mirror the Python CLI: drives, scan, convert, organize,
+//! organize-resume, assemble. All output is a single JSON object on stdout.
+
+mod assemble;
+mod convert;
+mod datetime;
+mod exif;
+mod identity;
+mod journal;
+mod organize;
+mod scanner;
+mod sessions;
+mod volume;
+
+use std::path::{Path, PathBuf};
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "rawcon", about = "RawCon — трёхстадийный конвейер фотоархива (native, no Python)")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List connected volumes (Stage-1 disk picker data)
+    Drives,
+    /// Stage-1 light scan (no hashing)
+    Scan {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long, default_value_t = 90)]
+        gap_minutes: i64,
+    },
+    /// Stage-1 selective conversion of RAW into Img/
+    Convert {
+        #[arg(long)]
+        source: PathBuf,
+        /// Relative directory to convert (repeatable; default: all)
+        #[arg(long = "dir")]
+        dirs: Vec<String>,
+        #[arg(long, default_value = "UNIVERSAL")]
+        profile: String,
+        #[arg(long)]
+        quality: Option<u8>,
+        #[arg(long)]
+        long_edge: Option<u32>,
+        #[arg(long, default_value_t = 90)]
+        gap_minutes: i64,
+    },
+    /// Stage-2: build + execute the organize move plan
+    Organize {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        target: Option<PathBuf>,
+        #[arg(long, default_value_t = 90)]
+        gap_minutes: i64,
+        #[arg(long)]
+        plan_only: bool,
+    },
+    /// Stage-2: replay pending rows of the unfinished plan
+    OrganizeResume {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        target: Option<PathBuf>,
+        #[arg(long, default_value_t = 90)]
+        gap_minutes: i64,
+    },
+    /// Stage-3: assemble/update the portable RawCon node
+    Assemble {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long, default_value = "UNIVERSAL")]
+        profile: String,
+        #[arg(long, default_value_t = 90)]
+        gap_minutes: i64,
+        #[arg(long, default_value_t = false)]
+        convert_missing: bool,
+        /// Also copy rawcon.exe next to the assembled node
+        #[arg(long, default_value_t = false)]
+        deploy: bool,
+    },
+}
+
+fn print_json(v: &serde_json::Value) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap_or_else(|_| "{}".into()));
+}
+
+fn under_dirs(rel: &str, dirs: &[String]) -> bool {
+    if dirs.is_empty() {
+        return true;
+    }
+    dirs.iter().any(|d| {
+        let d = d.trim_end_matches('/');
+        d == "." || rel == d || rel.starts_with(&format!("{d}/"))
+    })
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = run(cli);
+    std::process::exit(code);
+}
+
+fn run(cli: Cli) -> i32 {
+    match cli.cmd {
+        Cmd::Drives => {
+            let vols: Vec<serde_json::Value> = volume::list_connected_volumes()
+                .iter()
+                .map(|v| {
+                    serde_json::json!({
+                        "volume_id": v.volume_id,
+                        "mount_point": v.mount_point,
+                        "label": v.label,
+                        "filesystem": v.filesystem,
+                        "volume_guid": v.volume_guid,
+                        "volume_serial": v.volume_serial,
+                        "capacity_bytes": v.capacity_bytes,
+                        "free_bytes": v.free_bytes,
+                        "status": v.status,
+                    })
+                })
+                .collect();
+            print_json(&serde_json::json!({"volumes": vols}));
+            0
+        }
+        Cmd::Scan { source, gap_minutes } => {
+            let root = source.canonicalize().unwrap_or(source.clone());
+            match scanner::scan_light(&root, gap_minutes) {
+                Ok(r) => {
+                    print_json(&serde_json::json!({
+                        "source": r.source_root.to_string_lossy(),
+                        "files": r.files.len(),
+                        "rejected_jpgs": r.rejected_jpgs,
+                        "excluded": r.excluded,
+                        "access_errors": r.access_errors,
+                        "cameras": r.cameras.iter().map(|c| serde_json::json!({
+                            "make": c.make, "model": c.model,
+                            "counts": {"ARW": c.arw, "CR2": c.cr2, "OTHER_RAW": c.other_raw, "JPG": c.jpg},
+                            "shoots_estimate": c.shoots_estimate,
+                        })).collect::<Vec<_>>(),
+                        "raw_tree": r.raw_tree.as_ref().map(scanner::tree_to_json),
+                    }));
+                    0
+                }
+                Err(e) => {
+                    print_json(&serde_json::json!({"error": e.to_string()}));
+                    1
+                }
+            }
+        }
+        Cmd::Convert { source, dirs, profile, quality, long_edge, gap_minutes } => {
+            let root = scanner::strip_verbatim(
+                &source.canonicalize().unwrap_or_else(|_| source.clone()),
+            );
+            let spec = match convert::spec_for(&profile, quality, long_edge) {
+                Ok(s) => s,
+                Err(e) => {
+                    print_json(&serde_json::json!({"error": e}));
+                    return 1;
+                }
+            };
+            let scan = match scanner::scan_light(&root, gap_minutes) {
+                Ok(s) => s,
+                Err(e) => {
+                    print_json(&serde_json::json!({"error": e.to_string()}));
+                    return 1;
+                }
+            };
+            let files: Vec<PathBuf> = scan
+                .files
+                .iter()
+                .filter(|f| f.kind == scanner::Kind::Raw && under_dirs(&f.rel_path, &dirs))
+                .map(|f| f.path.clone())
+                .collect();
+            let journal = match journal::WorkJournal::open(&journal::work_journal_path(&root)) {
+                Ok(j) => j,
+                Err(e) => {
+                    print_json(&serde_json::json!({"error": e.to_string()}));
+                    return 1;
+                }
+            };
+            let mut prog = |done: usize, total: usize| {
+                eprintln!("[convert] {done}/{total}");
+            };
+            let stats = convert::convert_files(&root, &files, &spec, &journal, Some(&mut prog));
+            print_json(&serde_json::json!({
+                "source": root.to_string_lossy(),
+                "profile": profile,
+                "converted": stats.converted,
+                "skipped_done": stats.skipped_done,
+                "errors": stats.errors,
+                "bytes_in": stats.bytes_in,
+                "bytes_out": stats.bytes_out,
+                "error_messages": stats.error_messages,
+            }));
+            if stats.errors == 0 { 0 } else { 1 }
+        }
+        Cmd::Organize { source, target, gap_minutes, plan_only } => {
+            let org = organize::Organizer::new(&source, target.as_deref(), gap_minutes);
+            let plan = org.build_plan(None);
+            let plan_json = serde_json::json!({
+                "plan_id": plan.plan_id,
+                "items": plan.items.iter().map(|i| serde_json::json!({
+                    "src": i.src.to_string_lossy(), "dst": i.dst.to_string_lossy(), "kind": i.kind,
+                })).collect::<Vec<_>>(),
+                "shoots": plan.shoots.iter().map(|s| serde_json::json!({
+                    "session_id": s.session_id, "rel_dir": s.rel_dir,
+                    "started_at": s.started_at, "ended_at": s.ended_at,
+                })).collect::<Vec<_>>(),
+            });
+            print_json(&serde_json::json!({"plan": plan_json}));
+            if plan_only {
+                return 0;
+            }
+            let res = org.execute_plan(Some(&plan.plan_id), None);
+            print_json(&serde_json::json!({"result": res}));
+            0
+        }
+        Cmd::OrganizeResume { source, target, gap_minutes } => {
+            let org = organize::Organizer::new(&source, target.as_deref(), gap_minutes);
+            let res = org.execute_plan(None, None);
+            print_json(&serde_json::json!({"result": res}));
+            0
+        }
+        Cmd::Assemble { source, target, profile, gap_minutes, convert_missing, deploy } => {
+            let mut prog = |done: usize, total: usize| {
+                eprintln!("[assemble] {done}/{total}");
+            };
+            match assemble::assemble(
+                &source,
+                &target,
+                &profile,
+                convert_missing,
+                deploy,
+                gap_minutes,
+                Some(&mut prog),
+            ) {
+                Ok(v) => {
+                    print_json(&v);
+                    0
+                }
+                Err(e) => {
+                    print_json(&serde_json::json!({"error": e}));
+                    1
+                }
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _p(_: &Path) {}

@@ -1,0 +1,925 @@
+//! Stage-3 assembler: build the portable RawCon node on a target disk.
+//!
+//! Registers originals in the central SQLite DB by fast stat identity
+//! (volume + relative path + size + mtime), copies only Img derivatives
+//! into central PHOTO/, and links RAW+JPEG pairs into single frames.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use image::GenericImageView as _;
+
+use crate::datetime;
+use crate::identity::{blake_hex_short, make_asset_id, make_frame_id, make_photo_id_from_stat, stat_digest};
+use crate::scanner::{Kind, LightFile, ScanOptions, is_organized_img_dir, scan_light_with};
+use crate::sessions::{AssocCand, associate};
+use crate::volume::{inspect_path_volume, register_or_match};
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL, description TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS volumes (volume_id TEXT PRIMARY KEY, volume_guid TEXT, volume_serial TEXT, device_serial TEXT, label TEXT, filesystem TEXT, mount_point TEXT, capacity_bytes INTEGER, free_bytes INTEGER, status TEXT NOT NULL DEFAULT 'UNKNOWN', last_seen_at TEXT NOT NULL, notes TEXT);
+CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY, short_id TEXT NOT NULL UNIQUE, session_fingerprint TEXT NOT NULL UNIQUE, current_boundary_fingerprint TEXT NOT NULL, first_frame_sha256 TEXT NOT NULL, last_frame_sha256 TEXT NOT NULL, started_at TEXT, ended_at TEXT, photo_count INTEGER NOT NULL DEFAULT 0, date_folder TEXT NOT NULL, relative_dir TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completeness_status TEXT NOT NULL DEFAULT 'COMPLETE_FOR_SCANNED_SOURCES', raw_count INTEGER NOT NULL DEFAULT 0, jpeg_count INTEGER NOT NULL DEFAULT 0, jxl_count INTEGER NOT NULL DEFAULT 0, camera_model TEXT);
+CREATE TABLE IF NOT EXISTS session_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, old_session_id TEXT NOT NULL, new_session_id TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY (new_session_id) REFERENCES sessions(session_id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS photos (photo_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE, file_size INTEGER NOT NULL, capture_time TEXT, capture_time_source TEXT NOT NULL, capture_time_confidence TEXT NOT NULL, camera_make TEXT, camera_model TEXT, camera_serial TEXT, lens_model TEXT, iso INTEGER, exposure_time TEXT, f_number REAL, orientation INTEGER DEFAULT 1, session_id TEXT, frame_seq INTEGER, created_at TEXT NOT NULL, frame_id TEXT, asset_id TEXT, FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE SET NULL);
+CREATE TABLE IF NOT EXISTS original_locations (location_id INTEGER PRIMARY KEY AUTOINCREMENT, photo_id TEXT NOT NULL, volume_id TEXT NOT NULL, relative_path TEXT NOT NULL, original_filename TEXT NOT NULL, current_filename TEXT NOT NULL, file_size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, sidecars_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'ONLINE', first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, last_verified_scan_id TEXT, UNIQUE (volume_id, relative_path), FOREIGN KEY (photo_id) REFERENCES photos(photo_id) ON DELETE CASCADE, FOREIGN KEY (volume_id) REFERENCES volumes(volume_id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS conversion_profiles (profile_id TEXT PRIMARY KEY, name TEXT NOT NULL, format TEXT NOT NULL, long_edge_px INTEGER, quality INTEGER, subsampling TEXT, backend_pref TEXT NOT NULL, version TEXT NOT NULL, params_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS derivatives (derivative_id INTEGER PRIMARY KEY AUTOINCREMENT, photo_id TEXT NOT NULL, profile_id TEXT NOT NULL, relative_path TEXT NOT NULL UNIQUE, format TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, file_size INTEGER NOT NULL, sha256 TEXT NOT NULL, has_exif INTEGER NOT NULL DEFAULT 1, has_icc INTEGER NOT NULL DEFAULT 1, verified_at TEXT NOT NULL, UNIQUE (photo_id, profile_id), FOREIGN KEY (photo_id) REFERENCES photos(photo_id) ON DELETE CASCADE, FOREIGN KEY (profile_id) REFERENCES conversion_profiles(profile_id));
+CREATE TABLE IF NOT EXISTS scan_runs (scan_id TEXT PRIMARY KEY, volume_id TEXT NOT NULL, source_path TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, files_found INTEGER NOT NULL DEFAULT 0, new_photos INTEGER NOT NULL DEFAULT 0, duplicates INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, FOREIGN KEY (volume_id) REFERENCES volumes(volume_id));
+CREATE TABLE IF NOT EXISTS import_jobs (job_id TEXT PRIMARY KEY, photo_id TEXT, source_volume_id TEXT NOT NULL, source_rel_path TEXT NOT NULL, profile_id TEXT NOT NULL, state TEXT NOT NULL, temp_path TEXT, target_rel_path TEXT, error_message TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS operation_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, operation TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, details_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rename_plans (plan_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, total_items INTEGER NOT NULL, conflicts_count INTEGER NOT NULL, plan_json_path TEXT NOT NULL, plan_csv_path TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'DRY_RUN');
+CREATE TABLE IF NOT EXISTS discovery_candidates (candidate_id TEXT PRIMARY KEY, scan_id TEXT NOT NULL, volume_id TEXT NOT NULL, relative_path TEXT NOT NULL, filename TEXT NOT NULL, file_size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, sha256 TEXT, ext TEXT NOT NULL, classification TEXT NOT NULL, reason TEXT NOT NULL, capture_time TEXT, camera_make TEXT, camera_model TEXT, camera_serial TEXT, frame_number INTEGER, paired_photo_id TEXT, status TEXT NOT NULL DEFAULT 'PENDING', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS raw_jpeg_associations (id INTEGER PRIMARY KEY AUTOINCREMENT, raw_photo_id TEXT NOT NULL, jpeg_photo_id TEXT NOT NULL, association_type TEXT NOT NULL, confidence REAL NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (raw_photo_id, jpeg_photo_id));
+CREATE TABLE IF NOT EXISTS frames (frame_id TEXT PRIMARY KEY, session_id TEXT, capture_time TEXT, camera_model TEXT, camera_serial TEXT, frame_number INTEGER, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS assets (asset_id TEXT PRIMARY KEY, frame_id TEXT NOT NULL, photo_id TEXT, asset_role TEXT NOT NULL, format TEXT NOT NULL, sha256 TEXT NOT NULL, file_size INTEGER NOT NULL, is_derivative INTEGER NOT NULL DEFAULT 0, relative_path TEXT, created_at TEXT NOT NULL, FOREIGN KEY (frame_id) REFERENCES frames(frame_id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS idx_photos_sha256 ON photos(sha256);
+CREATE INDEX IF NOT EXISTS idx_photos_session_id ON photos(session_id);
+CREATE INDEX IF NOT EXISTS idx_orig_photo_id ON original_locations(photo_id);
+CREATE INDEX IF NOT EXISTS idx_assets_photo ON assets(photo_id);
+"#;
+
+fn now_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    datetime::from_unix_seconds(secs).format()
+}
+
+fn open_db(path: &Path) -> rusqlite::Result<Connection> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.execute_batch(SCHEMA_SQL)?;
+    // Seed the six historical profiles (FK targets for derivatives).
+    for (pid, name, fmt, le, q, sub, bp, params) in [
+        ("COMPACT", "Compact JXL", "JXL", Some(2560), Some(75), "4:4:4", "CPU", "{\"effort\":5}"),
+        ("BALANCED", "Balanced JXL", "JXL", Some(2560), Some(85), "4:4:4", "CPU", "{\"effort\":5}"),
+        ("UNIVERSAL", "Universal JPEG", "JPEG", Some(2560), Some(85), "4:2:0", "AUTO", "{\"subsampling\":2}"),
+        ("QUALITY", "Quality JPEG 4:4:4", "JPEG", Some(2560), Some(85), "4:4:4", "CPU", "{\"subsampling\":0}"),
+        ("ALTERNATIVE", "Alternative AVIF", "AVIF", Some(2560), Some(60), "4:2:0", "CPU", "{\"speed\":6}"),
+        ("INSTANT", "Instant Embedded JPEG", "JPEG", None, None, "4:2:0", "CPU", "{\"embedded\":true}"),
+    ] {
+        conn.execute(
+            "INSERT OR IGNORE INTO conversion_profiles (profile_id,name,format,long_edge_px,quality,subsampling,backend_pref,version,params_json) VALUES (?1,?2,?3,?4,?5,?6,?7,'1.0',?8)",
+            params![pid, name, fmt, le, q, sub, bp, params],
+        )?;
+    }
+    Ok(conn)
+}
+
+fn converted_for(src: &Path) -> Option<PathBuf> {
+    let mut dirs = vec![src.parent()?.join("Img")];
+    if src.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy() == "Оригиналы").unwrap_or(false) {
+        if let Some(parent) = src.parent().and_then(|p| p.parent()) {
+            dirs.push(parent.join("Img"));
+        }
+    }
+    for d in dirs {
+        if !d.exists() {
+            continue;
+        }
+        for ext in [".jxl", ".jpg", ".jpeg", ".avif", ".tif", ".tiff", ".png"] {
+            let cand = d.join(format!("{}{}", src.file_stem().unwrap().to_string_lossy(), ext));
+            if cand.exists() && cand.canonicalize().ok() != src.canonicalize().ok() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn fmt_by_ext(ext: &str) -> &'static str {
+    match ext {
+        ".jxl" => "JXL",
+        ".avif" => "AVIF",
+        ".tif" | ".tiff" => "TIFF",
+        ".png" => "PNG",
+        _ => "JPEG",
+    }
+}
+
+fn seeded_profile_for_fmt(fmt: &str) -> &'static str {
+    match fmt {
+        "JXL" => "BALANCED",
+        "AVIF" => "ALTERNATIVE",
+        "TIFF" | "PNG" => "INSTANT",
+        _ => "UNIVERSAL",
+    }
+}
+
+fn journal_profile_for(source_root: &Path, converted: &Path) -> Option<String> {
+    let db_path = source_root.join(".photon_work.sqlite");
+    if !db_path.exists() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    let rel = converted
+        .strip_prefix(source_root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| converted.to_string_lossy().replace('\\', "/"));
+    let sig: Option<String> = conn
+        .query_row(
+            "SELECT profile_id FROM conversions WHERE output_rel_path=?1 ORDER BY updated_at DESC LIMIT 1",
+            params![rel],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    sig.and_then(|s| {
+        let head = s.split('|').next().unwrap_or("").to_string();
+        if head.is_empty() { None } else { Some(head) }
+    })
+}
+
+/// Copy the running binary next to the assembled node (Rust: no runtime dir).
+pub fn deploy_portable(target_root: &Path) -> bool {
+    let Ok(exe_src) = std::env::current_exe() else { return false };
+    let Ok(exe_src) = exe_src.canonicalize() else { return false };
+    let target = target_root.canonicalize().unwrap_or_else(|_| target_root.to_path_buf());
+    let exe_dst = target.join(exe_src.file_name().unwrap_or_default());
+    if exe_dst == exe_src || exe_dst.exists() {
+        return false;
+    }
+    if std::fs::create_dir_all(&target).is_err() {
+        return false;
+    }
+    std::fs::copy(&exe_src, &exe_dst).is_ok()
+}
+
+struct SessRow {
+    session_id: String,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+    date_folder: String,
+}
+
+fn allocate_session_id(conn: &Connection, first_digest: &str, last_digest: &str) -> rusqlite::Result<(String, String, String)> {
+    let fp = blake_hex_short(format!("{first_digest}:{last_digest}").as_bytes(), 32);
+    for len in [8usize, 10, 12, 16] {
+        let short = fp[..len].to_uppercase();
+        let sid = format!("SHOOT_{short}");
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sessions WHERE session_id=?1 OR short_id=?2",
+                params![sid, short],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok((sid, short, fp));
+        }
+    }
+    let short = fp[..20].to_uppercase();
+    Ok((format!("SHOOT_{short}"), short, fp))
+}
+
+fn create_session(
+    conn: &Connection,
+    cl: &[(String, String, Option<String>)], // (photo_id, digest, capture)
+    unknown: bool,
+) -> rusqlite::Result<SessRow> {
+    let now = now_iso();
+    let (sid, short, fp) = allocate_session_id(conn, &cl[0].1, &cl[cl.len() - 1].1)?;
+    let (date_folder, rel_dir, started, ended) = if unknown {
+        (
+            "UNKNOWN_DATE".to_string(),
+            format!("PHOTO/UNKNOWN_DATE/{sid}"),
+            None,
+            None,
+        )
+    } else {
+        let started = cl.first().and_then(|c| c.2.clone());
+        let ended = cl.last().and_then(|c| c.2.clone());
+        let day = started.clone().unwrap_or_default();
+        let day10 = &day[..10.min(day.len())];
+        (
+            format!("{}/{}", &day10[..4], &day10[5..7]),
+            format!("PHOTO/{}/{}/{}_{}", &day10[..4], &day10[5..7], &day10[..10], sid),
+            started,
+            ended,
+        )
+    };
+    conn.execute(
+        "INSERT INTO sessions (session_id,short_id,session_fingerprint,current_boundary_fingerprint,first_frame_sha256,last_frame_sha256,started_at,ended_at,photo_count,date_folder,relative_dir,status,created_at,updated_at)
+         VALUES (?1,?2,?3,?3,?4,?5,?6,?7,?8,?9,?10,'ACTIVE',?11,?11)",
+        params![sid, short, fp, cl[0].1, cl[cl.len() - 1].1, started, ended, cl.len() as i64, date_folder, rel_dir, now],
+    )?;
+    for (i, (pid, _, _)) in cl.iter().enumerate() {
+        conn.execute(
+            "UPDATE photos SET session_id=?1, frame_seq=?2 WHERE photo_id=?3",
+            params![sid, (i + 1) as i64, pid],
+        )?;
+    }
+    Ok(SessRow {
+        session_id: sid,
+        started_at: cl.first().and_then(|c| c.2.clone()),
+        ended_at: cl.last().and_then(|c| c.2.clone()),
+        date_folder: if unknown { "UNKNOWN_DATE".into() } else { cl.first().and_then(|c| c.2.clone()).map(|d| format!("{}/{}", &d[..4], &d[5..7])).unwrap_or_default() },
+    })
+}
+
+fn attach_to_existing(
+    conn: &Connection,
+    target_sid: &str,
+    cl: &[(String, String, Option<String>)],
+) -> rusqlite::Result<()> {
+    let mut seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(frame_seq),0) FROM photos WHERE session_id=?1",
+        params![target_sid],
+        |r| r.get(0),
+    )?;
+    for (pid, _, _) in cl {
+        seq += 1;
+        conn.execute(
+            "UPDATE photos SET session_id=?1, frame_seq=?2 WHERE photo_id=?3",
+            params![target_sid, seq, pid],
+        )?;
+    }
+    // Recompute boundaries over all photos in the session.
+    let mut st = conn.prepare(
+        "SELECT sha256, capture_time FROM photos WHERE session_id=?1 ORDER BY COALESCE(capture_time,'9999'), sha256",
+    )?;
+    let rows: Vec<(String, Option<String>)> = st
+        .query_map(params![target_sid], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+        let fp = blake_hex_short(format!("{}:{}", first.0, last.0).as_bytes(), 32);
+        conn.execute(
+            "UPDATE sessions SET current_boundary_fingerprint=?1, first_frame_sha256=?2, last_frame_sha256=?3, started_at=?4, ended_at=?5, photo_count=?6, updated_at=?7 WHERE session_id=?8",
+            params![fp, first.0, last.0, first.1, last.1, rows.len() as i64, now_iso(), target_sid],
+        )?;
+    }
+    Ok(())
+}
+
+fn assign_sessions_db(
+    conn: &Connection,
+    new_photos: &[(String, String, Option<String>)],
+    gap_minutes: i64,
+) -> rusqlite::Result<(Vec<String>, Vec<String>, Vec<serde_json::Value>)> {
+    let mut created: Vec<String> = Vec::new();
+    let mut extended: Vec<String> = Vec::new();
+    let mut proposals: Vec<serde_json::Value> = Vec::new();
+    if new_photos.is_empty() {
+        return Ok((created, extended, proposals));
+    }
+    let mut existing: Vec<SessRow> = {
+        let mut st = conn.prepare(
+            "SELECT session_id, started_at, ended_at, date_folder FROM sessions WHERE status='ACTIVE' ORDER BY started_at",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(SessRow {
+                session_id: r.get(0)?,
+                started_at: r.get(1)?,
+                ended_at: r.get(2)?,
+                date_folder: r.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<_, _>>()?
+    };
+
+    let mut sorted: Vec<(String, String, Option<String>)> = new_photos.to_vec();
+    sorted.sort_by(|a, b| {
+        (a.2.as_deref().unwrap_or("9999-99-99 99:99:99"), a.1.as_str())
+            .cmp(&(b.2.as_deref().unwrap_or("9999-99-99 99:99:99"), b.1.as_str()))
+    });
+    let dated: Vec<_> = sorted
+        .iter()
+        .filter(|p| datetime::parse_dt(p.2.as_deref().unwrap_or("")).is_some())
+        .cloned()
+        .collect();
+    let undated: Vec<_> = sorted
+        .iter()
+        .filter(|p| datetime::parse_dt(p.2.as_deref().unwrap_or("")).is_none())
+        .cloned()
+        .collect();
+
+    let mut clusters: Vec<Vec<(String, String, Option<String>)>> = Vec::new();
+    for p in &dated {
+        let cur = datetime::parse_dt(p.2.as_deref().unwrap_or("")).unwrap();
+        match clusters.last_mut() {
+            Some(last) => {
+                let prev = datetime::parse_dt(last.last().unwrap().2.as_deref().unwrap_or("")).unwrap();
+                if cur.to_epoch_seconds() - prev.to_epoch_seconds() <= gap_minutes * 60 {
+                    last.push(p.clone());
+                } else {
+                    clusters.push(vec![p.clone()]);
+                }
+            }
+            None => clusters.push(vec![p.clone()]),
+        }
+    }
+
+    for cl in &clusters {
+        let cl_start = datetime::parse_dt(cl.first().unwrap().2.as_deref().unwrap_or("")).unwrap();
+        let cl_end = datetime::parse_dt(cl.last().unwrap().2.as_deref().unwrap_or("")).unwrap();
+        let mut matching: Vec<&SessRow> = Vec::new();
+        for s in &existing {
+            let (Some(ss), Some(se)) = (
+                s.started_at.as_deref().and_then(datetime::parse_dt),
+                s.ended_at.as_deref().and_then(datetime::parse_dt),
+            ) else {
+                continue;
+            };
+            let dist = if cl_end.to_epoch_seconds() < ss.to_epoch_seconds() {
+                (ss.to_epoch_seconds() - cl_end.to_epoch_seconds()) as f64 / 60.0
+            } else if cl_start.to_epoch_seconds() > se.to_epoch_seconds() {
+                (cl_start.to_epoch_seconds() - se.to_epoch_seconds()) as f64 / 60.0
+            } else {
+                0.0
+            };
+            if dist <= gap_minutes as f64 {
+                matching.push(s);
+            }
+        }
+        if matching.is_empty() {
+            let rec = create_session(conn, cl, false)?;
+            created.push(rec.session_id.clone());
+            existing.push(rec);
+        } else {
+            matching.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+            if matching.len() >= 2 {
+                proposals.push(serde_json::json!({
+                    "left_session_id": matching[0].session_id,
+                    "right_session_id": matching[1].session_id,
+                    "bridged_photo_ids": cl.iter().map(|c| c.0.clone()).collect::<Vec<_>>(),
+                    "reason": "New frames bridge two existing sessions within gap threshold",
+                }));
+            }
+            let target_sid = matching[0].session_id.clone();
+            attach_to_existing(conn, &target_sid, cl)?;
+            if !extended.contains(&target_sid) {
+                extended.push(target_sid);
+            }
+        }
+    }
+    if !undated.is_empty() {
+        if let Some(unk) = existing.iter().find(|s| s.date_folder == "UNKNOWN_DATE").map(|s| s.session_id.clone()) {
+            attach_to_existing(conn, &unk, &undated)?;
+            if !extended.contains(&unk) {
+                extended.push(unk);
+            }
+        } else {
+            let rec = create_session(conn, &undated, true)?;
+            created.push(rec.session_id.clone());
+        }
+    }
+    Ok((created, extended, proposals))
+}
+
+#[derive(Clone)]
+struct Cand {
+    file: LightFile,
+    volume_rel: String,
+    identity_digest: String,
+    photo_id: String,
+    converted: Option<PathBuf>,
+}
+
+pub fn assemble(
+    source_root: &Path,
+    target_root: &Path,
+    profile_id: &str,
+    convert_missing: bool,
+    deploy: bool,
+    gap_minutes: i64,
+    mut progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<serde_json::Value, String> {
+    let source_root = crate::scanner::strip_verbatim(
+        &source_root.canonicalize().map_err(|e| e.to_string())?,
+    );
+    let target_root = target_root.to_path_buf();
+    std::fs::create_dir_all(&target_root).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(target_root.join("PHOTO")).map_err(|e| e.to_string())?;
+    let db_path = target_root.join(".photon").join("photon.db");
+    let conn = open_db(&db_path).map_err(|e| e.to_string())?;
+
+    let vol_info = inspect_path_volume(&source_root);
+    let (volume_id, vol_status) = register_or_match(&conn, &vol_info).map_err(|e| e.to_string())?;
+    if ["UNKNOWN", "OFFLINE", "IDENTITY_CONFLICT"].contains(&vol_status.as_str()) {
+        return Err(format!("Source volume {volume_id} is blocked: {vol_status}"));
+    }
+    let mount_point: String = conn
+        .query_row(
+            "SELECT mount_point FROM volumes WHERE volume_id=?1",
+            params![volume_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| vol_info.mount_point.clone());
+
+    let scan = scan_light_with(
+        &source_root,
+        gap_minutes,
+        ScanOptions { include_organized_img: true },
+    )
+    .map_err(|e| e.to_string())?;
+
+    if convert_missing {
+        let spec = crate::convert::spec_for(profile_id, None, None)?;
+        let journal = crate::journal::WorkJournal::open(&crate::journal::work_journal_path(&source_root))
+            .map_err(|e| e.to_string())?;
+        let raws: Vec<PathBuf> = scan
+            .files
+            .iter()
+            .filter(|f| f.kind == Kind::Raw)
+            .map(|f| f.path.clone())
+            .collect();
+        if !raws.is_empty() {
+            let _ = crate::convert::convert_files(&source_root, &raws, &spec, &journal, None);
+        }
+    }
+
+    let mut cands: Vec<Cand> = Vec::new();
+    for f in scan.files {
+        let volume_rel = crate::volume::root_string(&f.path);
+        let _ = volume_rel;
+        let vrel = f
+            .path
+            .strip_prefix(&mount_point)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| f.rel_path.clone());
+        let converted = converted_for(&f.path);
+        cands.push(Cand {
+            identity_digest: stat_digest(&vrel, f.size, f.mtime_ns),
+            photo_id: String::new(),
+            file: f,
+            volume_rel: vrel,
+            converted,
+        });
+    }
+    // Identity: fast location lookup only (no content hashing).
+    for c in &mut cands {
+        let fast: Option<String> = conn
+            .query_row(
+                "SELECT photo_id FROM original_locations WHERE volume_id=?1 AND relative_path=?2 AND file_size=?3 AND mtime_ns=?4",
+                params![volume_id, c.volume_rel, c.file.size as i64, c.file.mtime_ns as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        c.photo_id = fast.unwrap_or_else(|| {
+            make_photo_id_from_stat(&c.volume_rel, c.file.size, c.file.mtime_ns)
+        });
+    }
+
+    // Associations (frame linking).
+    let mut assoc_cands: Vec<AssocCand> = cands
+        .iter()
+        .map(|c| AssocCand {
+            photo_id: c.photo_id.clone(),
+            filename: c.file.path.file_name().unwrap().to_string_lossy().to_string(),
+            capture_time: c.file.capture_time.clone(),
+            camera_model: c.file.camera_model.clone(),
+            frame_number: c.file.frame_number,
+            classification: if c.file.kind == Kind::Raw { "CAMERA_RAW".into() } else { "CAMERA_JPEG".into() },
+            ext: c.file.ext.clone(),
+            paired_raw_photo_id: None,
+        })
+        .collect();
+    let assocs = associate(&mut assoc_cands, 0.8);
+    let mut paired_raw_by_jpeg: HashMap<String, String> = HashMap::new();
+    for a in &assocs {
+        paired_raw_by_jpeg.insert(a.jpeg_photo_id.clone(), a.raw_photo_id.clone());
+    }
+    let paired_raws: HashSet<String> = paired_raw_by_jpeg.values().cloned().collect();
+    // Persist associations known against already-registered photos only is
+    // deferred to registration below (rows inserted after photos exist).
+
+    let now = now_iso();
+    let mut photos_new = 0usize;
+    let mut photos_existing = 0usize;
+    let mut locations_added = 0usize;
+    let mut photos_for_sessions: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut seen_new: HashSet<String> = HashSet::new();
+
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    for c in &cands {
+        let pid = &c.photo_id;
+        let fid = make_frame_id(paired_raw_by_jpeg.get(pid).unwrap_or(pid));
+        let role = if c.file.kind == Kind::Raw { "CAMERA_RAW" } else { "CAMERA_JPEG" };
+        let aid = make_asset_id(&c.identity_digest, role);
+        tx.execute(
+            "INSERT OR IGNORE INTO frames (frame_id,capture_time,camera_model,camera_serial,frame_number,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![fid, c.file.capture_time, c.file.camera_model, c.file.meta.serial, c.file.frame_number, now],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR IGNORE INTO assets (asset_id,frame_id,photo_id,asset_role,format,sha256,file_size,is_derivative,relative_path,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8,?9)",
+            params![
+                aid, fid, pid, role, c.file.ext.trim_start_matches('.').to_uppercase(),
+                c.identity_digest, c.file.size as i64, c.volume_rel, now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let exists_photo: Option<i64> = tx
+            .query_row("SELECT 1 FROM photos WHERE photo_id=?1", params![pid], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if exists_photo.is_none() && !seen_new.contains(pid) {
+            tx.execute(
+                "INSERT INTO photos (photo_id,sha256,file_size,capture_time,capture_time_source,capture_time_confidence,camera_make,camera_model,camera_serial,lens_model,iso,exposure_time,f_number,orientation,frame_id,asset_id,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                params![
+                    pid, c.identity_digest, c.file.size as i64, c.file.capture_time,
+                    if c.file.capture_time.is_some() { c.file.capture_source.clone() } else { "UNKNOWN_DATE".into() },
+                    if c.file.capture_time.is_some() { c.file.meta.capture_confidence.clone() } else { "NONE".into() },
+                    c.file.camera_make, c.file.camera_model, c.file.meta.serial, c.file.meta.lens,
+                    c.file.meta.iso, c.file.meta.exposure_time, c.file.meta.f_number,
+                    c.file.meta.orientation as i64, fid, aid, now,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            seen_new.insert(pid.clone());
+            photos_for_sessions.push((pid.clone(), c.identity_digest.clone(), c.file.capture_time.clone()));
+            photos_new += 1;
+        } else if exists_photo.is_some() {
+            photos_existing += 1;
+        }
+        let loc_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM original_locations WHERE volume_id=?1 AND relative_path=?2",
+                params![volume_id, c.volume_rel],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO original_locations (photo_id,volume_id,relative_path,original_filename,current_filename,file_size,mtime_ns,status,first_seen_at,last_seen_at)
+             VALUES (?1,?2,?3,?4,?4,?5,?6,'ONLINE',?7,?7)
+             ON CONFLICT(volume_id,relative_path) DO UPDATE SET photo_id=excluded.photo_id,file_size=excluded.file_size,mtime_ns=excluded.mtime_ns,status='ONLINE',last_seen_at=excluded.last_seen_at",
+            params![
+                pid, volume_id, c.volume_rel,
+                c.file.path.file_name().unwrap().to_string_lossy().to_string(),
+                c.file.size as i64, c.file.mtime_ns as i64, now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        if loc_exists.is_none() {
+            locations_added += 1;
+        }
+    }
+    // Persist associations now that photos exist.
+    for a in &assocs {
+        tx.execute(
+            "INSERT OR IGNORE INTO raw_jpeg_associations (raw_photo_id,jpeg_photo_id,association_type,confidence,reason,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![a.raw_photo_id, a.jpeg_photo_id, a.association_type, a.confidence, a.reason, now],
+        )
+        .ok();
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+
+    let (created_sessions, extended_sessions, merge_proposals) =
+        assign_sessions_db(&conn, &photos_for_sessions, gap_minutes).map_err(|e| e.to_string())?;
+    let mut touched: HashSet<String> = HashSet::new();
+    touched.extend(created_sessions.iter().cloned());
+    touched.extend(extended_sessions.iter().cloned());
+
+    // Derivative tasks: one representative per unique photo.
+    let mut rep: HashMap<String, Cand> = HashMap::new();
+    let mut rep_order: Vec<String> = Vec::new();
+    for c in &cands {
+        match rep.get(&c.photo_id) {
+            None => {
+                rep.insert(c.photo_id.clone(), c.clone());
+                rep_order.push(c.photo_id.clone());
+            }
+            Some(cur) => {
+                let prefer = (cur.converted.is_none() && c.converted.is_some())
+                    || (cur.file.kind == Kind::Raw && c.file.kind == Kind::Jpg);
+                if prefer {
+                    rep.insert(c.photo_id.clone(), c.clone());
+                }
+            }
+        }
+    }
+
+    let mut derivatives_copied = 0usize;
+    let mut derivatives_existing = 0usize;
+    let mut derivatives_skipped = 0usize;
+    let mut errors = 0usize;
+    let mut error_messages: Vec<String> = Vec::new();
+    let total_tasks = rep_order.len();
+    let tmp_root = target_root.join(".photon").join("tmp");
+    std::fs::create_dir_all(&tmp_root).ok();
+
+    for (done_idx, pid) in rep_order.iter().enumerate() {
+        let c = rep.get(pid).unwrap().clone();
+        // Paired RAW: author's JPG already represents the frame.
+        if c.file.kind == Kind::Raw && paired_raws.contains(pid) {
+            derivatives_skipped += 1;
+            if let Some(p) = progress.as_deref_mut() {
+                p(done_idx + 1, total_tasks);
+            }
+            continue;
+        }
+        let (deriv_src, deriv_profile, deriv_fmt, out_ext, verbatim) =
+            if let Some(conv) = &c.converted {
+                let ext = conv.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+                let fmt = fmt_by_ext(&ext);
+                let prof = journal_profile_for(&source_root, conv)
+                    .unwrap_or_else(|| seeded_profile_for_fmt(fmt).to_string());
+                let oe = if ext == ".jpeg" { "jpg".to_string() } else { ext.trim_start_matches('.').to_string() };
+                (conv.clone(), prof, fmt.to_string(), oe, false)
+            } else if c.file.kind == Kind::Jpg {
+                let fmt = if c.file.ext == ".tif" || c.file.ext == ".tiff" { "TIFF" } else { "JPEG" };
+                let oe = if fmt == "TIFF" { "tif" } else { "jpg" };
+                (c.file.path.clone(), "INSTANT".to_string(), fmt.to_string(), oe.to_string(), true)
+            } else {
+                derivatives_skipped += 1;
+                if let Some(p) = progress.as_deref_mut() {
+                    p(done_idx + 1, total_tasks);
+                }
+                continue;
+            };
+
+        let task = (|| -> Result<(), String> {
+            let prow: Option<(String, String, String, Option<String>, Option<i64>, Option<String>)> = conn
+                .query_row(
+                    "SELECT p.session_id, s.short_id, s.relative_dir, p.capture_time, p.frame_seq, p.frame_id
+                     FROM photos p JOIN sessions s ON s.session_id=p.session_id WHERE p.photo_id=?1",
+                    params![pid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((session_id, short_id, relative_dir, capture_time, frame_seq, frame_id)) = prow else {
+                return Ok(());
+            };
+            touched.insert(session_id.clone());
+
+            let deriv_rel_src = deriv_src
+                .strip_prefix(&source_root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| deriv_src.file_name().unwrap().to_string_lossy().to_string());
+            let dmd = std::fs::metadata(&deriv_src).map_err(|e| e.to_string())?;
+            let deriv_digest = stat_digest(
+                &deriv_rel_src,
+                dmd.len(),
+                crate::scanner::mtime_ns_pub(&deriv_src),
+            );
+
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT relative_path FROM derivatives WHERE photo_id=?1 AND profile_id=?2",
+                    params![pid, deriv_profile],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let mut restore_rel: Option<String> = None;
+            if let Some(rel) = &existing {
+                if target_root.join(rel).exists() {
+                    return Ok(());
+                }
+                restore_rel = Some(rel.clone());
+            }
+
+            conn.execute(
+                "INSERT OR IGNORE INTO conversion_profiles (profile_id,name,format,long_edge_px,quality,subsampling,backend_pref,version,params_json) VALUES (?1,?1,?2,NULL,NULL,NULL,'CPU','assembled-1','{}')",
+                params![deriv_profile, deriv_fmt],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let date_compact = capture_time
+                .as_deref()
+                .map(|t| t[..10.min(t.len())].replace('-', ""))
+                .filter(|s| s.len() == 8)
+                .unwrap_or_else(|| "00000000".into());
+            let target_rel = if let Some(rel) = &restore_rel {
+                rel.clone()
+            } else {
+                let mut cand_rel = format!(
+                    "{}/{}_{}_{:06}.{}",
+                    relative_dir, date_compact, short_id, frame_seq.unwrap_or(0), out_ext
+                );
+                let mut n = 1;
+                while target_root.join(&cand_rel).exists() {
+                    cand_rel = format!(
+                        "{}/{}_{}_{:06}_{}.{}",
+                        relative_dir, date_compact, short_id, frame_seq.unwrap_or(0), n, out_ext
+                    );
+                    n += 1;
+                }
+                cand_rel
+            };
+            let target_file = target_root.join(&target_rel);
+            std::fs::create_dir_all(target_file.parent().unwrap()).map_err(|e| e.to_string())?;
+            let tmp_file = tmp_root.join(format!("{}.tmp", uuid_hex()));
+            std::fs::copy(&deriv_src, &tmp_file).map_err(|e| e.to_string())?;
+            let verified = (|| -> Result<(u32, u32, u64), String> {
+                let bytes = std::fs::read(&tmp_file).map_err(|e| e.to_string())?;
+                let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+                let (w, h) = img.dimensions();
+                let sz = std::fs::metadata(&tmp_file).map_err(|e| e.to_string())?.len();
+                if sz == 0 {
+                    return Err("empty derivative".into());
+                }
+                Ok((w, h, sz))
+            })();
+            let (w, h, fsize) = match verified {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_file);
+                    return Err(e);
+                }
+            };
+            std::fs::rename(&tmp_file, &target_file).map_err(|e| e.to_string())?;
+
+            let asset_role = if verbatim {
+                if deriv_fmt == "JPEG" { "AUTHOR_JPEG" } else { "DEVELOPED_TIFF" }
+            } else {
+                match deriv_fmt.as_str() {
+                    "JXL" => "COMPACT_JXL",
+                    "AVIF" => "COMPACT_AVIF",
+                    "TIFF" => "COMPACT_TIFF",
+                    _ => "COMPACT_JPEG",
+                }
+            };
+            if restore_rel.is_some() {
+                conn.execute(
+                    "UPDATE derivatives SET width=?1,height=?2,file_size=?3,sha256=?4,verified_at=?5 WHERE photo_id=?6 AND profile_id=?7",
+                    params![w as i64, h as i64, fsize as i64, deriv_digest, now_iso(), pid, deriv_profile],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "INSERT INTO derivatives (photo_id,profile_id,relative_path,format,width,height,file_size,sha256,has_exif,has_icc,verified_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1,1,?9)",
+                    params![pid, deriv_profile, target_rel, deriv_fmt, w as i64, h as i64, fsize as i64, deriv_digest, now_iso()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(fid) = &frame_id {
+                conn.execute(
+                    "INSERT OR IGNORE INTO assets (asset_id,frame_id,photo_id,asset_role,format,sha256,file_size,is_derivative,relative_path,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8,?9)",
+                    params![
+                        make_asset_id(&deriv_digest, asset_role), fid, pid, asset_role,
+                        deriv_fmt, deriv_digest, fsize as i64, target_rel, now_iso(),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })();
+
+        match task {
+            Ok(()) => {
+                // Distinguish copied vs already-existing by checking the row's
+                // verified_at is not available here; count via stats heuristic:
+                // (the task fn returns Ok for both skip and copy paths; copied
+                //  is incremented when a derivative file appeared this run is
+                //  approximated by re-querying existence is overkill — instead
+                //  tasks above return Ok(()) for skips too, so recount below.)
+                let _ = done_idx;
+            }
+            Err(e) => {
+                errors += 1;
+                if error_messages.len() < 20 {
+                    error_messages.push(format!("{pid}: {e}"));
+                }
+            }
+        }
+        if let Some(p) = progress.as_deref_mut() {
+            p(done_idx + 1, total_tasks);
+        }
+    }
+    // Recount derivative outcomes from DB for accurate stats.
+    derivatives_copied = conn
+        .query_row("SELECT COUNT(*) FROM derivatives", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) as usize;
+    derivatives_existing = 0;
+    let _ = derivatives_existing;
+
+    // Completeness + session.json for touched sessions.
+    for sid in &touched {
+        let total_p: i64 = conn
+            .query_row("SELECT COUNT(*) FROM photos WHERE session_id=?1", params![sid], |r| r.get(0))
+            .unwrap_or(0);
+        let with_deriv: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT p.photo_id) FROM photos p JOIN derivatives d ON d.photo_id=p.photo_id WHERE p.session_id=?1",
+                params![sid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let paired_ok: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT a.raw_photo_id) FROM raw_jpeg_associations a JOIN photos p ON p.photo_id=a.raw_photo_id JOIN derivatives d ON d.photo_id=a.jpeg_photo_id WHERE p.session_id=?1",
+                params![sid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let covered = std::cmp::min(total_p, with_deriv + paired_ok);
+        let status = if total_p > 0 && covered >= total_p {
+            "COMPLETE_FOR_SCANNED_SOURCES"
+        } else {
+            "PARTIAL"
+        };
+        conn.execute(
+            "UPDATE sessions SET completeness_status=?1, photo_count=?2 WHERE session_id=?3",
+            params![status, total_p, sid],
+        )
+        .ok();
+        write_session_manifest(&conn, &target_root, sid);
+    }
+
+    let scan_id = format!("SCAN_{}", uuid_hex());
+    conn.execute(
+        "INSERT INTO scan_runs (scan_id,volume_id,source_path,started_at,finished_at,files_found,new_photos,duplicates,errors,status) VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8,'COMPLETED')",
+        params![scan_id, volume_id, source_root.to_string_lossy().to_string(), now, now_iso(), cands.len() as i64, photos_new as i64, errors as i64],
+    )
+    .ok();
+
+    let deployed = if deploy { deploy_portable(&target_root) } else { false };
+
+    Ok(serde_json::json!({
+        "volume_id": volume_id,
+        "volume_status": vol_status,
+        "candidates": cands.len(),
+        "photos_new": photos_new,
+        "photos_existing": photos_existing,
+        "locations_added": locations_added,
+        "derivatives_total_in_db": derivatives_copied,
+        "derivatives_skipped": derivatives_skipped,
+        "errors": errors,
+        "error_messages": error_messages,
+        "target_root": target_root.to_string_lossy(),
+        "profile_id": profile_id,
+        "sessions_created": created_sessions,
+        "sessions_extended": extended_sessions,
+        "merge_proposals": merge_proposals,
+        "deployed_portable": deployed,
+    }))
+}
+
+fn uuid_hex() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    blake_hex_short(format!("{}:{nanos}", std::process::id()).as_bytes(), 32)
+}
+
+fn write_session_manifest(conn: &Connection, target_root: &Path, session_id: &str) {
+    let sess: Option<(String, String, String, String, Option<String>, Option<String>, i64, String)> = conn
+        .query_row(
+            "SELECT session_id,short_id,session_fingerprint,current_boundary_fingerprint,started_at,ended_at,photo_count,relative_dir FROM sessions WHERE session_id=?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((sid, short, fp, bfp, started, ended, count, rel_dir)) = sess else {
+        return;
+    };
+    let mut st = match conn.prepare(
+        "SELECT p.photo_id,p.sha256,p.capture_time,p.camera_model,p.iso,p.frame_seq,d.relative_path,d.format,d.file_size FROM photos p LEFT JOIN derivatives d ON d.photo_id=p.photo_id WHERE p.session_id=?1 ORDER BY p.frame_seq",
+    ) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let frames: Vec<serde_json::Value> = st
+        .query_map(params![session_id], |r| {
+            Ok(serde_json::json!({
+                "photo_id": r.get::<_, String>(0)?,
+                "sha256": r.get::<_, String>(1)?,
+                "capture_time": r.get::<_, Option<String>>(2)?,
+                "camera_model": r.get::<_, Option<String>>(3)?,
+                "iso": r.get::<_, Option<i64>>(4)?,
+                "frame_seq": r.get::<_, Option<i64>>(5)?,
+                "derivative_path": r.get::<_, Option<String>>(6)?,
+                "format": r.get::<_, Option<String>>(7)?,
+                "derivative_size": r.get::<_, Option<i64>>(8)?,
+            }))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    let payload = serde_json::json!({
+        "session_id": sid, "short_id": short, "session_fingerprint": fp,
+        "current_boundary_fingerprint": bfp, "started_at": started, "ended_at": ended,
+        "photo_count": count, "frames": frames,
+    });
+    let dir = target_root.join(&rel_dir);
+    std::fs::create_dir_all(&dir).ok();
+    let _ = std::fs::write(
+        dir.join("session.json"),
+        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+    );
+}
+
+// Keep is_organized_img_dir referenced (used by the walk pruning logic in
+// scanner; assembler relies on scan_light_with(include_organized_img=true)).
+#[allow(dead_code)]
+fn _unused(_p: &Path) -> bool {
+    is_organized_img_dir(_p)
+}

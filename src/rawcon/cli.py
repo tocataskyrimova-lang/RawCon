@@ -128,7 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gap-minutes", type=int, default=90)
     p.set_defaults(fn=_cmd_scan)
 
-    p = sub.add_parser("convert", help="Stage-1 selective conversion into .photon_out/Img")
+    p = sub.add_parser("convert", help="Stage-1 selective conversion into Img/")
     p.add_argument("--source", type=Path, required=True)
     p.add_argument("--dir", action="append", default=[], help="relative dir to convert (repeatable; default: all)")
     p.add_argument("--profile", default="BALANCED")
@@ -153,7 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gap-minutes", type=int, default=90)
     p.set_defaults(fn=_cmd_organize_resume)
 
-    p = sub.add_parser("assemble", help="Stage-3: build/update portable PHOTON node")
+    p = sub.add_parser("assemble", help="Stage-3: build/update portable RawCon node")
     p.add_argument("--source", type=Path, required=True)
     p.add_argument("--target", type=Path, required=True)
     p.add_argument("--profile", default="BALANCED")

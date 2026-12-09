@@ -1,9 +1,9 @@
 """RawCon 3-step wizard (replaces the former 5-tab PHOTON UI).
 
 Stage 1: pick disk → light scan → camera summary + RAW directory tree →
-         selective conversion into .photon_out/Img/
+         selective conversion into Img/
 Stage 2: leave as-is, or organize Год/Месяц/Съёмка/Оригиналы|Img by move plan
-Stage 3: assemble the portable PHOTON node (only Img into central PHOTO/)
+Stage 3: assemble the portable RawCon node (only Img into central PHOTO/)
 
 PySide6 is imported lazily/guarded so the package stays importable (and the
 core testable) without the UI stack.
@@ -84,9 +84,27 @@ if _HAS_QT:
             row2.addWidget(btn_browse)
             layout.addLayout(row2)
 
-            self.btn_scan = QPushButton("Сканировать (лёгкий, без SHA-256)")
+            self.btn_scan = QPushButton("Сканировать (лёгкий, без хэширования)")
             self.btn_scan.clicked.connect(self._start_scan)
             layout.addWidget(self.btn_scan)
+
+            # Pause/Stop controls for the running scan or conversion.
+            self._scheduler = None
+            self._scan_stop = None
+            self._scan_pause = None
+            self._paused = False
+            self._running = False
+            ctl = QHBoxLayout()
+            self.btn_pause = QPushButton("Пауза")
+            self.btn_pause.setEnabled(False)
+            self.btn_pause.clicked.connect(self._toggle_pause)
+            self.btn_stop = QPushButton("Стоп")
+            self.btn_stop.setEnabled(False)
+            self.btn_stop.clicked.connect(self._stop_work)
+            ctl.addWidget(self.btn_pause)
+            ctl.addWidget(self.btn_stop)
+            ctl.addStretch(1)
+            layout.addLayout(ctl)
 
             self.lbl_summary = QLabel("Скан ещё не выполнен.")
             self.lbl_summary.setWordWrap(True)
@@ -102,7 +120,7 @@ if _HAS_QT:
             self.cmb_profile = QComboBox()
             self.cmb_profile.addItems(list(PROFILES.keys()))
             self.cmb_profile.setCurrentText("BALANCED")
-            self.btn_convert = QPushButton("Сконвертировать отмеченное в .photon_out/Img/")
+            self.btn_convert = QPushButton("Сконвертировать RAW отмеченного в Img/")
             self.btn_convert.clicked.connect(self._start_convert)
             row3.addWidget(QLabel("Профиль:"))
             row3.addWidget(self.cmb_profile)
@@ -139,16 +157,71 @@ if _HAS_QT:
         def _source(self) -> Path:
             return Path((self.edit_source.text() or "").strip())
 
+        def _set_running(self, running: bool) -> None:
+            self._running = running
+            self.btn_scan.setEnabled(not running)
+            self.btn_convert.setEnabled(not running)
+            self.btn_pause.setEnabled(running)
+            self.btn_stop.setEnabled(running)
+            if not running:
+                self.btn_pause.setText("Пауза")
+                self._paused = False
+                self._scheduler = None
+                self._scan_stop = None
+                self._scan_pause = None
+
+        def _toggle_pause(self) -> None:
+            if self._scheduler is not None:
+                if self._paused:
+                    self._scheduler.resume()
+                    self._paused = False
+                    self.btn_pause.setText("Пауза")
+                else:
+                    self._scheduler.pause()
+                    self._paused = True
+                    self.btn_pause.setText("Продолжить")
+            elif self._scan_pause is not None:
+                if self._paused:
+                    self._scan_pause.set()
+                    self._paused = False
+                    self.btn_pause.setText("Пауза")
+                else:
+                    self._scan_pause.clear()
+                    self._paused = True
+                    self.btn_pause.setText("Продолжить")
+
+        def _stop_work(self) -> None:
+            if self._scheduler is not None:
+                self._scheduler.stop()
+            if self._scan_stop is not None:
+                self._scan_stop.set()
+            if self._scan_pause is not None:
+                self._scan_pause.set()  # unblock a paused wait
+
         def _start_scan(self) -> None:
+            if self._running:
+                return
             src = self._source()
             if not src.exists():
                 QMessageBox.warning(self, "Ошибка", f"Путь не найден: {src}")
                 return
             self.wizard._state["source"] = str(src)
+            import threading
+
             from ..core.light_scanner import scan_light
 
+            stop_event = threading.Event()
+            pause_event = threading.Event()
+            pause_event.set()
+            self._scan_stop = stop_event
+            self._scan_pause = pause_event
+            self._scheduler = None
+
             def work(progress):
-                result = scan_light(src, progress_cb=progress)
+                result = scan_light(
+                    src, progress_cb=progress,
+                    stop_event=stop_event, pause_event=pause_event,
+                )
                 self.wizard._state["scan"] = result
                 return {"files": len(result.files)}
 
@@ -163,7 +236,7 @@ if _HAS_QT:
             ]
             for cs in result.camera_summaries():
                 lines.append(
-                    f"• {cs.make or '?'} {cs.model or '?'}: RAW {cs.counts.get('RAW', 0)}, JPG {cs.counts.get('JPG', 0)}, съёмок ≈ {cs.shoots_estimate}"
+                    f"• {cs.make or '?'} {cs.model or '?'}: ARW {cs.counts.get('ARW', 0)}, CR2 {cs.counts.get('CR2', 0)}, OTHER_RAW {cs.counts.get('OTHER_RAW', 0)}, JPG {cs.counts.get('JPG', 0)}, съёмок ≈ {cs.shoots_estimate}"
                 )
             self.lbl_summary.setText("\n".join(lines))
             self._fill_tree(result.raw_tree)
@@ -188,9 +261,14 @@ if _HAS_QT:
                     add(item, ch)
                 return item
 
-            # Show top-level children (root itself is implicit).
-            for ch in node.children:
-                add(None, ch)
+            # Root fix: when RAW files sit directly in the scanned root (or
+            # there are no subdirectories at all) the root node itself must
+            # be shown, otherwise the tree looks empty.
+            if node.own_raw_count > 0 or not node.children:
+                add(None, node)
+            else:
+                for ch in node.children:
+                    add(None, ch)
             self.tree.expandAll()
 
         def _checked_rel_dirs(self) -> list[str]:
@@ -207,6 +285,8 @@ if _HAS_QT:
             return out
 
         def _start_convert(self) -> None:
+            if self._running:
+                return
             result = self.wizard._state.get("scan")
             if result is None:
                 QMessageBox.warning(self, "Сначала скан", "Выполните сканирование Стадии 1.")
@@ -221,14 +301,25 @@ if _HAS_QT:
                 rel = lf.rel_path
                 return any(rel == c or rel.startswith(c.rstrip("/") + "/") or c == "." for c in checked)
 
-            files = [lf.path for lf in result.files if under_checked(lf)]
+            # Stage 1 converts RAW only; camera JPGs go to Img/ as-is at Stage 2/3.
+            files = [lf.path for lf in result.files if lf.kind == "RAW" and under_checked(lf)]
             profile = self.cmb_profile.currentText()
             src_root = self._source()
+
+            from ..engines.scheduler import AdaptiveScheduler, SchedulerConfig
+
+            scheduler = AdaptiveScheduler(SchedulerConfig(mode="AUTO", max_workers=0))
+            scheduler.reset()
+            self._scheduler = scheduler
+            self._scan_stop = None
+            self._scan_pause = None
 
             def work(progress):
                 from ..services.conversion_service import ConversionService
 
-                return ConversionService(src_root).convert_files(files, profile_id=profile, progress_cb=progress)
+                return ConversionService(src_root).convert_files(
+                    files, profile_id=profile, progress_cb=progress, scheduler=scheduler
+                )
 
             self._run(work, self._on_convert_done)
 
@@ -238,6 +329,7 @@ if _HAS_QT:
             )
 
         def _run(self, fn, on_done) -> None:
+            self._set_running(True)
             worker = _Worker(fn)
             self.wizard._state["_worker1"] = worker
             worker.progress.connect(
@@ -247,8 +339,17 @@ if _HAS_QT:
                     else str(p)
                 )
             )
-            worker.finished.connect(on_done)
-            worker.failed.connect(lambda e: QMessageBox.critical(self, "Ошибка", e))
+
+            def _done(res):
+                self._set_running(False)
+                on_done(res)
+
+            def _failed(err):
+                self._set_running(False)
+                QMessageBox.critical(self, "Ошибка", err)
+
+            worker.finished.connect(_done)
+            worker.failed.connect(_failed)
             worker.start()
 
     class Stage2Page(QWizardPage):
@@ -257,7 +358,7 @@ if _HAS_QT:
             self.wizard = wizard
             self.setTitle("Стадия 2 — наведение порядка (опционально)")
             layout = QVBoxLayout(self)
-            self.rb_leave = QRadioButton("Оставить как есть (.photon_out/Img/ уже рядом с RAW)")
+            self.rb_leave = QRadioButton("Оставить как есть (Img/ уже рядом с RAW)")
             self.rb_leave.setChecked(True)
             self.rb_organize = QRadioButton("Навести порядок: Год/Месяц/Съёмка/Оригиналы + Img")
             layout.addWidget(self.rb_leave)
@@ -318,21 +419,29 @@ if _HAS_QT:
                 if isinstance(p, dict)
                 else None
             )
-            worker.finished.connect(
-                lambda r: self.lbl.setText(
+
+            def _done2(r):
+                self.btn.setEnabled(True)
+                self.lbl.setText(
                     f"Стадия 2: moved={r.get('moved')} already={r.get('already_moved')} errors={r.get('errors')} pending={r.get('pending_remaining')} (plan {r.get('plan_id')})"
                 )
-            )
-            worker.failed.connect(lambda e: QMessageBox.critical(self, "Ошибка", e))
+
+            def _failed2(e):
+                self.btn.setEnabled(True)
+                QMessageBox.critical(self, "Ошибка", e)
+
+            self.btn.setEnabled(False)
+            worker.finished.connect(_done2)
+            worker.failed.connect(_failed2)
             worker.start()
 
     class Stage3Page(QWizardPage):
         def __init__(self, wizard: "RawConWizard"):
             super().__init__()
             self.wizard = wizard
-            self.setTitle("Стадия 3 — сборка портативного узла PHOTON")
+            self.setTitle("Стадия 3 — сборка портативного узла RawCon")
             layout = QVBoxLayout(self)
-            from PySide6.QtWidgets import QLineEdit
+            from PySide6.QtWidgets import QCheckBox, QLineEdit
 
             row = QHBoxLayout()
             self.edit_target = QLineEdit()
@@ -344,10 +453,13 @@ if _HAS_QT:
             layout.addLayout(row)
             lbl = QLabel(
                 "В PHOTO/ копируются только Img; RAW остаются на исходных томах. "
-                "Повторный запуск идемпотентен по SHA-256."
+                "Повторный запуск идемпотентен по stat-идентичности (том+путь+размер+mtime)."
             )
             lbl.setWordWrap(True)
             layout.addWidget(lbl)
+            self.chk_deploy = QCheckBox("Скопировать RawCon.exe и runtime рядом с базой")
+            self.chk_deploy.setChecked(True)
+            layout.addWidget(self.chk_deploy)
             self.btn = QPushButton("Собрать / обновить базу")
             self.btn.clicked.connect(self._execute)
             layout.addWidget(self.btn)
@@ -356,7 +468,7 @@ if _HAS_QT:
             layout.addWidget(self.lbl)
 
         def _browse(self) -> None:
-            d = QFileDialog.getExistingDirectory(self, "Целевой диск/папка узла PHOTON")
+            d = QFileDialog.getExistingDirectory(self, "Целевой диск/папка узла RawCon")
             if d:
                 self.edit_target.setText(d)
 
@@ -364,7 +476,7 @@ if _HAS_QT:
             src = self.wizard._state.get("source", "")
             if src and not self.edit_target.text():
                 anchor = Path(src).anchor or "C:\\"
-                self.edit_target.setText(str(Path(anchor) / "PHOTON"))
+                self.edit_target.setText(str(Path(anchor) / "RawCon"))
 
         def _execute(self) -> None:
             src = Path(self.wizard._state.get("source", ""))
@@ -373,10 +485,12 @@ if _HAS_QT:
                 QMessageBox.warning(self, "Ошибка", "Укажите источник и целевой узел.")
                 return
 
+            deploy_flag = self.chk_deploy.isChecked()
+
             def work(progress):
                 from ..services.assembler_service import AssemblerService
 
-                return AssemblerService().assemble(src, target, progress_cb=progress)
+                return AssemblerService().assemble(src, target, progress_cb=progress, deploy=deploy_flag)
 
             worker = _Worker(work)
             self.wizard._state["_worker3"] = worker
@@ -385,15 +499,24 @@ if _HAS_QT:
                 if isinstance(p, dict)
                 else None
             )
-            worker.finished.connect(
-                lambda r: self.lbl.setText(
+
+            def _done3(r):
+                self.btn.setEnabled(True)
+                self.lbl.setText(
                     "Сборка завершена: "
                     f"новых фото {r.get('photos_new')}, локаций добавлено {r.get('locations_added')}, "
                     f"Img скопировано {r.get('derivatives_copied')}, уже было {r.get('derivatives_registered_existing')}, "
-                    f"без дериватива {r.get('derivatives_skipped')}, ошибок {r.get('errors')}."
+                    f"без дериватива {r.get('derivatives_skipped')}, ошибок {r.get('errors')}. "
+                    f"Портативный exe рядом с базой: {r.get('deployed_portable')}."
                 )
-            )
-            worker.failed.connect(lambda e: QMessageBox.critical(self, "Ошибка сборки", e))
+
+            def _failed3(e):
+                self.btn.setEnabled(True)
+                QMessageBox.critical(self, "Ошибка сборки", e)
+
+            self.btn.setEnabled(False)
+            worker.finished.connect(_done3)
+            worker.failed.connect(_failed3)
             worker.start()
 
     class RawConWizard(QWizard):
@@ -412,9 +535,22 @@ def run_wizard() -> int:
         raise RuntimeError("PySide6 is not installed: pip install PySide6 (or use `app.py cli ...`)")
     import sys
 
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from ..core.portable import ArchiveLock, resolve_archive_root
 
     app = QApplication(sys.argv)
+    lock = ArchiveLock(resolve_archive_root())
+    try:
+        lock.acquire()
+    except RuntimeError as e:
+        QMessageBox.critical(None, "RawCon уже запущен", str(e))
+        return 2
     wizard = RawConWizard()
+    wizard.finished.connect(lambda _r: lock.release())
+    app.aboutToQuit.connect(lock.release)
     wizard.show()
-    return int(app.exec())
+    try:
+        return int(app.exec())
+    finally:
+        lock.release()
