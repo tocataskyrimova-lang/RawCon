@@ -1,0 +1,50 @@
+import sqlite3
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from helpers import make_jpg, make_raw
+
+from rawcon.services.assembler_service import AssemblerService
+
+
+class TestAssembler(unittest.TestCase):
+    def test_assemble_jpg_tree_and_idempotent_rerun(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "src"
+            target = Path(td) / "PHOTON"
+            t10 = datetime(2026, 1, 15, 10, 0)
+            make_raw(root / "a" / "DSC0001.ARW", dt=t10)
+            make_jpg(root / "a" / "DSC0001.jpg", dt_str="2026:01:15 10:00:00")
+            make_jpg(root / "a" / "DSC0002.jpg", dt_str="2026:01:15 10:30:00")
+
+            svc = AssemblerService()
+            stats = svc.assemble(root, target)
+            self.assertEqual(stats["errors"], 0, stats)
+            self.assertEqual(stats["photos_new"], 3, stats)
+            # 2 camera JPGs copied verbatim; paired RAW intentionally skipped
+            self.assertEqual(stats["derivatives_copied"], 2, stats)
+            self.assertTrue((target / ".photon" / "photon.db").exists())
+            self.assertTrue(list((target / "PHOTO").rglob("*.jpg")))
+
+            conn = sqlite3.connect(str(target / ".photon" / "photon.db"))
+            try:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0], 3)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM derivatives").fetchone()[0], 2)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 1)
+            finally:
+                conn.close()
+
+            stats2 = svc.assemble(root, target)
+            self.assertEqual(stats2["errors"], 0, stats2)
+            self.assertEqual(stats2["photos_new"], 0, stats2)
+            self.assertEqual(stats2["derivatives_copied"], 0, stats2)
+
+
+if __name__ == "__main__":
+    unittest.main()

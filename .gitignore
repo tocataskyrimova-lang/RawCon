@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# RawCon runtime artefacts (never commit archive data)
+.photon/
+.photon_out/
+.photon_work.sqlite
+*.db
+*.db-wal
+*.db-shm
+PHOTO/
+*.tmp
+
+# OS / secrets
+.DS_Store
+Thumbs.db
+.env
+*.local

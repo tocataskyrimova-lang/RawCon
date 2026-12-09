@@ -1,0 +1,5 @@
+{
+  "excluded_dirs": ["$recycle.bin", "system volume information", "windows", "program files", "program files (x86)", "programdata", "temp", "cache", ".git", "__pycache__", "appdata"],
+  "excluded_name_patterns": ["screenshot", "скриншот", "screen shot", "wallpaper", "favicon", "icon", "sprite", "avatar", "banner", "thumbnail", "thumb_"],
+  "min_file_size_bytes": 15360
+}
