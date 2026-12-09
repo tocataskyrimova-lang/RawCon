@@ -77,12 +77,16 @@ def _query_device_serial(drive_letter: str) -> Optional[str]:
         return None
 
 
-def inspect_path_volume(path: Path) -> VolumeInfo:
-    """Inspect real Windows volume hosting ``path``."""
+def inspect_path_volume(path: Path, include_device_serial: bool = False) -> VolumeInfo:
+    """Inspect real Windows volume hosting ``path``.
+
+    Fast by default: device serial lookup spawns powershell.exe and is only
+    done on request (Stage 3 assembly passes include_device_serial=True).
+    """
     resolved = Path(path).resolve()
     anchor = resolved.anchor or str(resolved)
     guid, vol_serial, label, fs = _win32_volume_info(anchor)
-    dev_serial = _query_device_serial(anchor)
+    dev_serial = _query_device_serial(anchor) if include_device_serial else None
     try:
         usage = shutil.disk_usage(anchor)
         cap, free = int(usage.total), int(usage.free)

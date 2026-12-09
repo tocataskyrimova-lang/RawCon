@@ -36,8 +36,8 @@ class ProfileSpec:
 
 
 PROFILES: dict[str, ProfileSpec] = {
-    "COMPACT": ProfileSpec("COMPACT", "JXL", "jxl", 2560, 75, None, effort=5),
-    "BALANCED": ProfileSpec("BALANCED", "JXL", "jxl", 2560, 85, None, effort=5),
+    "COMPACT": ProfileSpec("COMPACT", "JXL", "jxl", 2560, 75, None, effort=3),
+    "BALANCED": ProfileSpec("BALANCED", "JXL", "jxl", 2560, 85, None, effort=3),
     "UNIVERSAL": ProfileSpec("UNIVERSAL", "JPEG", "jpg", 2560, 85, 2),
     "QUALITY": ProfileSpec("QUALITY", "JPEG", "jpg", 2560, 85, 0),
     "ALTERNATIVE": ProfileSpec("ALTERNATIVE", "AVIF", "avif", 2560, 60, None, speed=6),

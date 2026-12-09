@@ -219,7 +219,7 @@ class AssemblerService:
 
         db = ArchiveDatabase(target_root / ".photon" / "photon.db")
         reg = VolumeRegistry(db)
-        vol_info = inspect_path_volume(source_root)
+        vol_info = inspect_path_volume(source_root, include_device_serial=True)
         volume_id, vol_status = reg.register_or_match(vol_info)
         if vol_status in BLOCKED_VOLUME_STATUSES:
             db.close()

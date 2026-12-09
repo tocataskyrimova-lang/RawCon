@@ -91,7 +91,7 @@ def _tags_via_exifread(path: Path) -> dict:
     import exifread  # lazy: optional dependency
 
     with Path(path).open("rb") as f:
-        return dict(exifread.process_file(f, details=False))
+        return dict(exifread.process_file(f, stop_tag="UNDEF", details=False))
 
 
 def _tags_via_pillow(path: Path) -> dict:

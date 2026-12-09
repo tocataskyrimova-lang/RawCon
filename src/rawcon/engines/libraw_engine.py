@@ -43,6 +43,9 @@ class LibRawEngine:
                 output_color=rawpy.ColorSpace.sRGB,
                 output_bps=8,
                 fbdd_noise_reduction=rawpy.FBDDNoiseReductionMode.Off,
+                # Half-size demosaic (~4x faster) when the target is a
+                # compact preview anyway (long edge <= 2600 px).
+                half_size=bool(long_edge_px and long_edge_px <= 2600),
             )
         im = Image.fromarray(rgb).convert("RGB")
         if long_edge_px:

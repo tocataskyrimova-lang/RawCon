@@ -286,8 +286,8 @@ _ADDED_COLUMNS = {
 }
 
 DEFAULT_PROFILES = (
-    ("COMPACT", "Compact JXL", "JXL", 2560, 75, "4:4:4", "CPU", "1.0", {"effort": 5}),
-    ("BALANCED", "Balanced JXL", "JXL", 2560, 85, "4:4:4", "CPU", "1.0", {"effort": 5}),
+    ("COMPACT", "Compact JXL", "JXL", 2560, 75, "4:4:4", "CPU", "1.0", {"effort": 3}),
+    ("BALANCED", "Balanced JXL", "JXL", 2560, 85, "4:4:4", "CPU", "1.0", {"effort": 3}),
     ("UNIVERSAL", "Universal JPEG", "JPEG", 2560, 85, "4:2:0", "AUTO", "1.0", {"subsampling": 2}),
     ("QUALITY", "Quality JPEG 4:4:4", "JPEG", 2560, 85, "4:4:4", "CPU", "1.0", {"subsampling": 0}),
     ("ALTERNATIVE", "Alternative AVIF", "AVIF", 2560, 60, "4:2:0", "CPU", "1.0", {"speed": 6}),
