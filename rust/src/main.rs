@@ -1,20 +1,27 @@
-//! RawCon native binary (no Python): Stage 1-3 pipeline CLI.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! RawCon native binary (no Python).
 //!
-//! Subcommands mirror the Python CLI: drives, scan, convert, organize,
-//! organize-resume, assemble. All output is a single JSON object on stdout.
+//! No arguments (double-click) or `--ui`: embedded local Web UI on
+//! 127.0.0.1 with a single-instance mutex. Subcommands (drives, scan,
+//! convert, organize, organize-resume, assemble) keep the CLI contract:
+//! a single JSON object on stdout.
 
 mod assemble;
 mod convert;
 mod datetime;
 mod exif;
 mod identity;
+mod job;
 mod journal;
 mod organize;
 mod scanner;
 mod sessions;
 mod volume;
+mod web;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
@@ -22,7 +29,13 @@ use clap::{Parser, Subcommand};
 #[command(name = "rawcon", about = "RawCon — трёхстадийный конвейер фотоархива (native, no Python)")]
 struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
+    /// Launch the embedded Web UI (default when no subcommand is given)
+    #[arg(long)]
+    ui: bool,
+    /// Web UI port (0 = free ephemeral port)
+    #[arg(long)]
+    port: Option<u16>,
 }
 
 #[derive(Subcommand)]
@@ -51,6 +64,9 @@ enum Cmd {
         long_edge: Option<u32>,
         #[arg(long, default_value_t = 90)]
         gap_minutes: i64,
+        /// Prefer an external RAW decoder next to the exe (dcraw_emu/darktable-cli)
+        #[arg(long, default_value_t = false)]
+        use_external_decoder: bool,
     },
     /// Stage-2: build + execute the organize move plan
     Organize {
@@ -105,13 +121,96 @@ fn under_dirs(rel: &str, dirs: &[String]) -> bool {
 }
 
 fn main() {
+    // Release builds are WINDOWS-subsystem (no console on double-click).
+    // When launched from a terminal with CLI args, attach to the parent
+    // console so JSON stdout/stderr work as usual.
+    #[cfg(windows)]
+    if std::env::args().len() > 1 {
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(0xFFFF_FFFF);
+        }
+    }
     let cli = Cli::parse();
-    let code = run(cli);
+    let code = if cli.ui || cli.cmd.is_none() {
+        run_ui(cli.port.unwrap_or(0))
+    } else {
+        run(cli.cmd.unwrap())
+    };
     std::process::exit(code);
 }
 
-fn run(cli: Cli) -> i32 {
-    match cli.cmd {
+fn lock_file_path() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+        .unwrap_or_default();
+    exe_dir.join(".rawcon.lock")
+}
+
+/// Named-mutex single instance. Returns false when another instance runs.
+fn acquire_single_instance() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        static HANDLE: OnceLock<usize> = OnceLock::new();
+        let name: Vec<u16> = "Global\\RawCon_WebUI_Lock"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        if GetLastError() == 183 {
+            // ERROR_ALREADY_EXISTS
+            let _ = CloseHandle(h);
+            return false;
+        }
+        HANDLE.get_or_init(|| h as usize);
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn run_ui(port: u16) -> i32 {
+    if !acquire_single_instance() {
+        // Second launch: open the already-running instance and exit.
+        if let Ok(txt) = std::fs::read_to_string(lock_file_path()) {
+            if let Ok(p) = txt.trim().parse::<u16>() {
+                web::open_browser(&format!("http://127.0.0.1:{p}/"));
+                return 0;
+            }
+        }
+        eprintln!("RawCon Web UI is already running");
+        return 2;
+    }
+    let (listener, actual_port) = match web::bind(port) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("failed to bind Web UI server: {e}");
+            return 1;
+        }
+    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+        .unwrap_or_default();
+    let _ = std::fs::write(lock_file_path(), actual_port.to_string());
+    let state = Arc::new(web::AppState::new(exe_dir));
+    web::open_browser(&format!("http://127.0.0.1:{actual_port}/"));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    web::serve_listener(listener, state, shutdown);
+    let _ = std::fs::remove_file(lock_file_path());
+    0
+}
+
+fn run(cmd: Cmd) -> i32 {
+    match cmd {
         Cmd::Drives => {
             let vols: Vec<serde_json::Value> = volume::list_connected_volumes()
                 .iter()
@@ -157,7 +256,7 @@ fn run(cli: Cli) -> i32 {
                 }
             }
         }
-        Cmd::Convert { source, dirs, profile, quality, long_edge, gap_minutes } => {
+        Cmd::Convert { source, dirs, profile, quality, long_edge, gap_minutes, use_external_decoder } => {
             let root = scanner::strip_verbatim(
                 &source.canonicalize().unwrap_or_else(|_| source.clone()),
             );
@@ -191,7 +290,9 @@ fn run(cli: Cli) -> i32 {
             let mut prog = |done: usize, total: usize| {
                 eprintln!("[convert] {done}/{total}");
             };
-            let stats = convert::convert_files(&root, &files, &spec, &journal, Some(&mut prog));
+            let stats = convert::convert_files_ctrl(
+                &root, &files, &spec, &journal, Some(&mut prog), None, use_external_decoder,
+            );
             print_json(&serde_json::json!({
                 "source": root.to_string_lossy(),
                 "profile": profile,
@@ -200,6 +301,9 @@ fn run(cli: Cli) -> i32 {
                 "errors": stats.errors,
                 "bytes_in": stats.bytes_in,
                 "bytes_out": stats.bytes_out,
+                "low_res_previews": stats.low_res_previews,
+                "stopped": stats.stopped,
+                "external_decoder_used": stats.external_decoder_used,
                 "error_messages": stats.error_messages,
             }));
             if stats.errors == 0 { 0 } else { 1 }

@@ -138,7 +138,9 @@ pub fn query_device_serial(drive_root: &str) -> Option<String> {
 }
 
 pub fn inspect_path_volume(path: &Path) -> VolumeInfo {
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let resolved = crate::scanner::strip_verbatim(
+        &path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+    );
     let anchor = root_string(&resolved);
     let (guid, vol_serial, label, fs) = win32_volume_info(&anchor);
     let dev_serial = query_device_serial(&anchor);

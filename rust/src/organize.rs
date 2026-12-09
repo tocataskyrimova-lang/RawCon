@@ -132,7 +132,7 @@ impl Organizer {
         let scan = scan_light_with(
             &self.source_root,
             self.gap_minutes,
-            ScanOptions { include_organized_img: true },
+            ScanOptions { include_organized_img: true, control: None },
         )
         .unwrap_or_else(|_| panic!("cannot scan {}", self.source_root.display()));
         let files: Vec<LightFile> = scan.files;
@@ -321,6 +321,15 @@ impl Organizer {
     }
 
     pub fn execute_plan(&self, plan_id: Option<&str>, limit: Option<usize>) -> serde_json::Value {
+        self.execute_plan_ctrl(plan_id, limit, None)
+    }
+
+    pub fn execute_plan_ctrl(
+        &self,
+        plan_id: Option<&str>,
+        limit: Option<usize>,
+        control: Option<crate::job::JobControl>,
+    ) -> serde_json::Value {
         let pid = plan_id.map(|s| s.to_string()).or_else(|| self.journal.unfinished_plan_id());
         let Some(pid) = pid else {
             return serde_json::json!({"plan_id": null, "moved": 0, "already_moved": 0, "errors": 0, "pending_remaining": 0});
@@ -345,6 +354,18 @@ impl Organizer {
                 if moved >= l {
                     break;
                 }
+            }
+            if let Some(c) = &control {
+                if c.is_stopped() {
+                    break;
+                }
+                c.wait_if_paused();
+                if c.is_stopped() {
+                    break;
+                }
+                c.set_current(&row.src_path);
+                c.total.store(total as usize, std::sync::atomic::Ordering::Relaxed);
+                c.bump_done();
             }
             let src = Path::new(&row.src_path);
             let dst = Path::new(&row.dst_path);

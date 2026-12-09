@@ -5,7 +5,7 @@
 //! embedded JPEG preview (TIFF JPEGInterchangeFormat). Full RAW development
 //! (LibRaw parity) and JXL/AVIF encoding are explicit unsupported errors.
 
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,6 +13,7 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView};
 
 use crate::exif;
+use crate::job::JobControl;
 use crate::journal::WorkJournal;
 use crate::scanner::RAW_EXTS;
 
@@ -57,7 +58,58 @@ pub struct ConvertStats {
     pub errors: usize,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    pub low_res_previews: usize,
+    pub stopped: bool,
+    pub external_decoder_used: bool,
     pub error_messages: Vec<String>,
+}
+
+/// Optional external RAW decoder next to the executable (Task 3):
+/// `dcraw_emu.exe` (LibRaw) preferred, then `darktable-cli.exe`.
+pub fn find_external_decoder_in(dir: &Path) -> Option<PathBuf> {
+    for name in ["dcraw_emu.exe", "darktable-cli.exe"] {
+        let p = dir.join(name);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn find_external_decoder() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    find_external_decoder_in(dir)
+}
+
+fn decode_with_external(src: &Path, exe: &Path) -> Option<DynamicImage> {
+    let name = exe.file_name().unwrap().to_string_lossy().to_lowercase();
+    if name.contains("dcraw") {
+        let out = std::process::Command::new(exe)
+            .args(["-e", "-c"])
+            .arg(src)
+            .output()
+            .ok()?;
+        if out.status.success() && !out.stdout.is_empty() {
+            return image::load_from_memory(&out.stdout).ok();
+        }
+        return None;
+    }
+    if name.contains("darktable") {
+        let tmp = std::env::temp_dir().join(format!(
+            "rawcon_dt_{}.jpg",
+            std::process::id()
+        ));
+        let out = std::process::Command::new(exe).arg(src).arg(&tmp).output().ok()?;
+        let img = if out.status.success() || tmp.exists() {
+            image::open(&tmp).ok()
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&tmp);
+        return img;
+    }
+    None
 }
 
 fn out_dir_for(src: &Path) -> PathBuf {
@@ -90,13 +142,23 @@ fn resize_long_edge(img: DynamicImage, long_edge: Option<u32>) -> DynamicImage {
     img.resize(nw, nh, FilterType::Lanczos3)
 }
 
-fn decode_source(src: &Path, meta: &exif::Meta) -> Result<DynamicImage, String> {
+fn decode_source(
+    src: &Path,
+    meta: &exif::Meta,
+    external: Option<&Path>,
+) -> Result<DynamicImage, String> {
     let ext = src
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
         .unwrap_or_default();
     let _ = meta;
     if RAW_EXTS.contains(&ext.as_str()) {
+        if let Some(exe) = external {
+            if let Some(img) = decode_with_external(src, exe) {
+                return Ok(img);
+            }
+            // fall through to embedded preview on external failure
+        }
         let bytes = exif::extract_embedded_jpeg(src).ok_or_else(|| {
             "no embedded JPEG preview in RAW (Rust v1 has no RAW developer yet)".to_string()
         })?;
@@ -110,8 +172,26 @@ pub fn convert_files(
     files: &[PathBuf],
     profile: &Profile,
     journal: &WorkJournal,
-    mut progress: Option<&mut dyn FnMut(usize, usize)>,
+    progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> ConvertStats {
+    convert_files_ctrl(source_root, files, profile, journal, progress, None, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn convert_files_ctrl(
+    source_root: &Path,
+    files: &[PathBuf],
+    profile: &Profile,
+    journal: &WorkJournal,
+    mut progress: Option<&mut dyn FnMut(usize, usize)>,
+    control: Option<JobControl>,
+    use_external_decoder: bool,
+) -> ConvertStats {
+    let external = if use_external_decoder {
+        find_external_decoder()
+    } else {
+        None
+    };
     let source_root_owned = crate::scanner::strip_verbatim(
         &source_root.canonicalize().unwrap_or_else(|_| source_root.to_path_buf()),
     );
@@ -119,7 +199,12 @@ pub fn convert_files(
     let t0 = Instant::now();
     let sig = profile_sig(profile);
     let mut stats = ConvertStats::default();
+    stats.external_decoder_used = external.is_some();
     let total = files.len();
+    if let Some(c) = &control {
+        c.total.store(total, std::sync::atomic::Ordering::Relaxed);
+        c.done.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut done = 0usize;
 
     // Clean stale tmp files in target Img dirs.
@@ -142,6 +227,18 @@ pub fn convert_files(
     }
 
     for src in files {
+        if let Some(c) = &control {
+            if c.is_stopped() {
+                stats.stopped = true;
+                break;
+            }
+            c.wait_if_paused();
+            if c.is_stopped() {
+                stats.stopped = true;
+                break;
+            }
+            c.set_current(&src.to_string_lossy());
+        }
         let md = match std::fs::metadata(src) {
             Ok(m) => m,
             Err(e) => {
@@ -181,11 +278,18 @@ pub fn convert_files(
             continue;
         }
 
-        let result = (|| -> Result<u64, String> {
+        let result = (|| -> Result<(u64, bool), String> {
             std::fs::create_dir_all(out_path.parent().unwrap()).map_err(|e| e.to_string())?;
             let meta = exif::extract_metadata(src);
-            let img = decode_source(src, &meta)?;
-            let img = correct_orientation(img, meta.orientation);
+            let decoded = decode_source(src, &meta, external.as_deref())?;
+            let (dw, dh) = decoded.dimensions();
+            let src_ext = src
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                .unwrap_or_default();
+            // Task 3: RAW embedded-preview resolution control (<2000px long side).
+            let low_res = RAW_EXTS.contains(&src_ext.as_str()) && dw.max(dh) < 2000;
+            let img = correct_orientation(decoded, meta.orientation);
             let img = resize_long_edge(img, profile.long_edge);
             let uniq = format!(
                 "{}{}",
@@ -200,15 +304,21 @@ pub fn convert_files(
                 src.file_stem().unwrap().to_string_lossy(),
                 &uniq[uniq.len().saturating_sub(8)..]
             ));
-            let f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            let mut enc =
-                image::codecs::jpeg::JpegEncoder::new_with_quality(f, profile.quality);
-            let enc_res = {
-                enc.encode_image(&img).map_err(|e| e.to_string())
-            };
-            if let Err(e) = enc_res {
+            // Encode to memory, inject base EXIF (Orientation reset to 1),
+            // then write the tmp file for verification.
+            let mut cursor = Cursor::new(Vec::<u8>::new());
+            {
+                let mut enc =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, profile.quality);
+                if let Err(e) = enc.encode_image(&img) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.to_string());
+                }
+            }
+            let jpeg_bytes = exif::inject_into_jpeg(cursor.into_inner(), &meta);
+            if let Err(e) = std::fs::write(&tmp, &jpeg_bytes) {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(e);
+                return Err(e.to_string());
             }
             // Verify: full decode + non-empty (no content hashing).
             let verified = (|| -> Result<u64, String> {
@@ -229,7 +339,7 @@ pub fn convert_files(
                         .map(|r| r.to_string_lossy().replace('\\', "/"))
                         .unwrap_or_else(|_| out_path.to_string_lossy().replace('\\', "/"));
                     let _ = journal.mark_conversion_done(&rel, size, mtime_ns, &sig, &out_rel, None);
-                    Ok(out_size)
+                    Ok((out_size, low_res))
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
@@ -239,10 +349,13 @@ pub fn convert_files(
         })();
 
         match result {
-            Ok(out_size) => {
+            Ok((out_size, low_res)) => {
                 stats.converted += 1;
                 stats.bytes_in += size;
                 stats.bytes_out += out_size;
+                if low_res {
+                    stats.low_res_previews += 1;
+                }
             }
             Err(e) => {
                 stats.errors += 1;
@@ -259,4 +372,104 @@ pub fn convert_files(
     }
     let _ = t0;
     stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rawcon-convert-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn jpeg_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([((x * 7) % 256) as u8, ((y * 11) % 256) as u8, 128])
+        });
+        let mut cur = Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 90);
+        enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+        cur.into_inner()
+    }
+
+    fn fake_arw_with_preview(dir: &Path, jpeg: &[u8]) -> PathBuf {
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"II");
+        b.extend_from_slice(&42u16.to_le_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        let off = (8 + 2 + 24 + 4) as u32;
+        for (tag, val) in [(0x0201u16, off), (0x0202u16, jpeg.len() as u32)] {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&4u16.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&val.to_le_bytes());
+        }
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(jpeg);
+        let p = dir.join("DSC0001.ARW");
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    #[test]
+    fn orientation_rotation_dims() {
+        let img = DynamicImage::new_rgb8(4, 2);
+        let rotated = correct_orientation(img, 6);
+        assert_eq!(rotated.dimensions(), (2, 4));
+        let img = DynamicImage::new_rgb8(4, 2);
+        assert_eq!(correct_orientation(img, 1).dimensions(), (4, 2));
+    }
+
+    #[test]
+    fn convert_writes_exif_and_counts_low_res_preview() {
+        let root = temp_root("exif");
+        let srcdir = root.join("a");
+        std::fs::create_dir_all(&srcdir).unwrap();
+        // Source JPG with EXIF via our injector (orientation 6 in source meta
+        // is written as 1 by the builder; pixel rotation is unit-tested above).
+        let meta = crate::exif::Meta {
+            make: Some("Canon".into()),
+            model: Some("EOS R5".into()),
+            capture_time: Some("2026-01-15 10:00:00".into()),
+            iso: Some(400),
+            exposure_time: Some("1/125".into()),
+            f_number: Some(2.8),
+            lens: Some("RF 24-105".into()),
+            orientation: 6,
+            ..Default::default()
+        };
+        let src_jpg = srcdir.join("IMG001.jpg");
+        std::fs::write(&src_jpg, crate::exif::inject_into_jpeg(jpeg_bytes(64, 32), &meta)).unwrap();
+        let arw = fake_arw_with_preview(&srcdir, &jpeg_bytes(16, 12));
+
+        let journal = WorkJournal::open(&root.join(".photon_work.sqlite")).unwrap();
+        let spec = spec_for("UNIVERSAL", None, None).unwrap();
+        let stats = convert_files(&root, &[arw, src_jpg.clone()], &spec, &journal, None);
+        assert_eq!(stats.converted, 2, "{stats:?}");
+        assert_eq!(stats.low_res_previews, 1, "{stats:?}");
+
+        let out_jpg = srcdir.join("Img").join("IMG001.jpg");
+        let out_bytes = std::fs::read(&out_jpg).unwrap();
+        let parsed = crate::exif::parse_metadata_bytes(&out_bytes).expect("output EXIF");
+        assert_eq!(parsed.make.as_deref(), Some("Canon"));
+        assert_eq!(parsed.model.as_deref(), Some("EOS R5"));
+        assert_eq!(parsed.capture_time.as_deref(), Some("2026-01-15 10:00:00"));
+        assert_eq!(parsed.orientation, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_decoder_discovery() {
+        let dir = temp_root("extdec");
+        assert!(find_external_decoder_in(&dir).is_none());
+        let f = dir.join("dcraw_emu.exe");
+        std::fs::File::create(&f).unwrap().write_all(b"MZ").unwrap();
+        assert_eq!(find_external_decoder_in(&dir), Some(f));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

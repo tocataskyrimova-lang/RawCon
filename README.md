@@ -47,8 +47,10 @@ target\release\rawcon.exe scan --source D:\2026
 target\release\rawcon.exe assemble --source D:\2026 --target E:\RawCon --deploy
 ```
 
-Ограничения Rust v1 (CLI без GUI, JPEG-профили, RAW из embedded JPEG,
-без JXL/AVIF-энкода) — см. `rust/README.md`. Python-версия собирается
+Запуск без аргументов поднимает встроенный Web UI (4 вкладки: Стадии 1–3
+и Поиск/просмотр архива); CLI-подкоманды сохранены. Ограничения Rust v1 —
+JPEG-профили, RAW из embedded JPEG (или внешнего dcraw/darktable рядом
+с exe), без JXL/AVIF-энкода — см. `rust/README.md`. Python-версия собирается
 автономным `.\build_exe.ps1` (`dist\RawCon\RawCon.exe` + `runtime\`).
 
 ## Тесты

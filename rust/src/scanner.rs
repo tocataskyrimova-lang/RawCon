@@ -169,11 +169,13 @@ fn mtime_ns_of(p: &Path) -> i128 {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct ScanOptions {
     /// Keep organized `<shoot>/Img` dirs (Stage2/3 collection); Stage-1 light
     /// scan passes false and prunes every `img/` directory.
     pub include_organized_img: bool,
+    /// Optional pause/stop/progress control (Web UI jobs).
+    pub control: Option<crate::job::JobControl>,
 }
 
 pub fn scan_light(root: &Path, gap_minutes: i64) -> std::io::Result<ScanResult> {
@@ -198,6 +200,7 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions) -> std:
         std::collections::HashMap::new();
     let mut own_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
 
+    let control = opts.control.clone();
     let walker = WalkDir::new(&root).follow_links(false);
     for entry in walker.into_iter().filter_entry(|e| {
         if e.depth() == 0 {
@@ -229,6 +232,17 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions) -> std:
         };
         if !entry.file_type().is_file() {
             continue;
+        }
+        if let Some(c) = &control {
+            if c.is_stopped() {
+                break;
+            }
+            c.wait_if_paused();
+            if c.is_stopped() {
+                break;
+            }
+            c.set_current(&entry.path().to_string_lossy());
+            c.bump_done();
         }
         let path = entry.path().to_path_buf();
         let ext = path

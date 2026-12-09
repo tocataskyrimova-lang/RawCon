@@ -420,7 +420,7 @@ pub fn assemble(
     let scan = scan_light_with(
         &source_root,
         gap_minutes,
-        ScanOptions { include_organized_img: true },
+        ScanOptions { include_organized_img: true, control: None },
     )
     .map_err(|e| e.to_string())?;
 

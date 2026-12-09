@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>RawCon</title>
+<style>
+  body { font-family: Segoe UI, system-ui, sans-serif; margin: 0; background: #14171c; color: #e6e9ee; }
+  header { padding: 10px 16px; background: #1c2129; display: flex; gap: 8px; align-items: center; }
+  header h1 { font-size: 17px; margin: 0 12px 0 0; }
+  .tab { background: #2a3038; color: #cfd6df; border: 1px solid #3a424e; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+  .tab.active { background: #0a64d8; color: #fff; }
+  main { padding: 16px; max-width: 1280px; margin: 0 auto; }
+  .card { background: #1c2129; border: 1px solid #2c333e; border-radius: 8px; padding: 14px; margin-bottom: 14px; }
+  label { display: inline-block; margin-right: 8px; color: #9fb0c3; }
+  input, select { background: #12151a; color: #e6e9ee; border: 1px solid #39424f; border-radius: 5px; padding: 6px 8px; }
+  button { background: #0a64d8; color: #fff; border: 0; border-radius: 6px; padding: 7px 14px; cursor: pointer; margin-right: 6px; }
+  button:disabled { background: #39424f; cursor: default; }
+  button.secondary { background: #39424f; }
+  table { border-collapse: collapse; width: 100%; margin-top: 10px; }
+  th, td { border-bottom: 1px solid #2c333e; padding: 6px 8px; text-align: left; font-size: 14px; }
+  th { color: #9fb0c3; font-weight: 600; }
+  progress { width: 100%; height: 18px; }
+  .muted { color: #9fb0c3; font-size: 13px; }
+  .banner { background: #5a4310; border: 1px solid #8a6d1f; color: #ffe9a8; border-radius: 6px; padding: 8px 10px; margin: 10px 0; display: none; }
+  pre { background: #12151a; border: 1px solid #2c333e; border-radius: 6px; padding: 10px; overflow: auto; font-size: 12px; }
+  .grid { display: grid; grid-template-columns: 300px 1fr; gap: 14px; }
+  .sess { padding: 8px; border: 1px solid #2c333e; border-radius: 6px; margin-bottom: 8px; cursor: pointer; background: #12151a; }
+  .sess:hover { border-color: #0a64d8; }
+  .thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .thumbs figure { margin: 0; }
+  .thumbs img { width: 100%; border-radius: 6px; cursor: zoom-in; background: #000; }
+  .thumbs figcaption { font-size: 11px; color: #9fb0c3; word-break: break-all; }
+  #modal { position: fixed; inset: 0; background: rgba(0,0,0,.88); display: none; align-items: center; justify-content: center; z-index: 10; }
+  #modal img { max-width: 94vw; max-height: 90vh; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>RawCon</h1>
+  <button class="tab" data-tab="stage1">Стадия 1: Диск и конвертация</button>
+  <button class="tab" data-tab="stage2">Стадия 2: Наведение порядка</button>
+  <button class="tab" data-tab="stage3">Стадия 3: Портативная база</button>
+  <button class="tab" data-tab="search">Поиск и архив</button>
+  <span style="flex:1"></span>
+  <button class="secondary" id="btnShutdown">Закрыть RawCon</button>
+</header>
+<main>
+  <!-- Stage 1 -->
+  <section id="page-stage1">
+    <div class="card">
+      <div>
+        <label>Диск:</label><select id="driveSelect"></select>
+        <label style="margin-left:12px">Или путь:</label><input id="sourceInput" size="42" placeholder="D:\2026">
+        <button id="btnScan">Сканировать</button>
+      </div>
+      <div id="camStats" style="margin-top:10px"></div>
+      <table id="treeTable">
+        <thead><tr><th></th><th>Папка</th><th>Своих RAW</th><th>Всего RAW</th><th>Объём МБ</th></tr></thead>
+        <tbody id="treeBody"></tbody>
+      </table>
+      <div style="margin-top:10px">
+        <label>Профиль:</label>
+        <select id="profileSelect"><option>UNIVERSAL</option><option>QUALITY</option></select>
+        <label style="margin-left:10px"><input type="checkbox" id="chkExternal"> Использовать внешний RAW-декодер (если найден рядом с exe)</label>
+      </div>
+      <div style="margin-top:10px">
+        <button id="btnConvert">Конвертировать выбранные RAW</button>
+        <button class="secondary" id="btnPause" disabled>Пауза</button>
+        <button class="secondary" id="btnResume" disabled>Продолжить</button>
+        <button class="secondary" id="btnStop" disabled>Стоп</button>
+      </div>
+      <progress id="jobBar" max="100" value="0"></progress>
+      <div class="muted" id="jobLabel">Готово к сканированию.</div>
+      <pre id="scanOut" class="hidden"></pre>
+    </div>
+  </section>
+
+  <!-- Stage 2 -->
+  <section id="page-stage2" class="hidden">
+    <div class="card">
+      <div><label><input type="radio" name="orgMode" value="leave" checked> Оставить как есть</label></div>
+      <div style="margin-top:6px"><label><input type="radio" name="orgMode" value="organize"> Навести порядок (Год/Месяц/Съёмка/Оригиналы + Img)</label></div>
+      <div style="margin-top:10px"><label>Порог съёмки (мин):</label><input id="gapInput" type="number" value="90" min="5" max="720"></div>
+      <div class="banner" id="pendingBanner"></div>
+      <div style="margin-top:10px">
+        <button id="btnOrganize">Выполнить Стадию 2</button>
+        <button class="secondary" id="btnResumeOrganize">Продолжить незавершённый перенос</button>
+      </div>
+      <pre id="orgOut"></pre>
+    </div>
+  </section>
+
+  <!-- Stage 3 -->
+  <section id="page-stage3" class="hidden">
+    <div class="card">
+      <div>
+        <label>Целевая папка:</label><input id="targetInput" size="46" placeholder="E:\RawCon">
+      </div>
+      <div style="margin-top:8px"><label><input type="checkbox" id="chkDeploy" checked> Скопировать rawcon.exe рядом с базой</label></div>
+      <div style="margin-top:10px"><button id="btnAssemble">Собрать / обновить базу</button></div>
+      <pre id="asmOut"></pre>
+    </div>
+  </section>
+
+  <!-- Search -->
+  <section id="page-search" class="hidden">
+    <div class="card">
+      <label>База (папка узла):</label><input id="dbRootInput" size="30">
+      <label style="margin-left:10px">Камера:</label><select id="fltCamera"><option value="">Все</option></select>
+      <label style="margin-left:10px">Год:</label><input id="fltYear" size="5" placeholder="2026">
+      <label style="margin-left:10px">Месяц:</label><input id="fltMonth" size="3" placeholder="01">
+      <label style="margin-left:10px">Поиск:</label><input id="fltQ" size="18" placeholder="имя файла / SHOOT">
+      <button id="btnSearch">Найти</button>
+      <div class="muted" id="searchInfo"></div>
+    </div>
+    <div class="grid">
+      <div id="sessList"></div>
+      <div>
+        <div id="sessTitle" class="muted">Выберите съёмку</div>
+        <div class="thumbs" id="thumbs"></div>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="modal"><img id="modalImg" alt=""></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let state = { source: "", scan: null, dbRoot: "" };
+
+function showTab(name) {
+  ["stage1","stage2","stage3","search"].forEach(t => {
+    $("page-" + t).classList.toggle("hidden", t !== name);
+  });
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+  if (name === "stage2") refreshPending();
+  if (name === "search") doSearch();
+}
+document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => showTab(b.dataset.tab)));
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const t = await r.text();
+  try { return JSON.parse(t); } catch { return { raw: t, status: r.status }; }
+}
+function postJson(path, obj) {
+  return api(path, { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(obj) });
+}
+
+// --- startup logic ---
+async function init() {
+  const st = await api("/api/state");
+  state.dbRoot = st.db_root || "";
+  $("dbRootInput").value = state.dbRoot;
+  if (st.has_sessions) showTab("search"); else showTab("stage1");
+  loadDrives();
+  setInterval(pollJob, 600);
+}
+async function loadDrives() {
+  const d = await api("/api/drives");
+  const sel = $("driveSelect");
+  sel.innerHTML = "";
+  (d.volumes || []).forEach(v => {
+    const o = document.createElement("option");
+    o.value = v.mount_point;
+    o.textContent = `${v.mount_point} ${v.label || ""} (свободно ${v.free_gb.toFixed(1)} / ${v.capacity_gb.toFixed(1)} GB)`;
+    sel.appendChild(o);
+  });
+  if (sel.options.length) $("sourceInput").value = sel.value;
+}
+$("driveSelect").addEventListener("change", e => { $("sourceInput").value = e.target.value; });
+
+// --- job polling ---
+function setJobButtons(running) {
+  $("btnScan").disabled = running;
+  $("btnConvert").disabled = running;
+  $("btnPause").disabled = !running;
+  $("btnResume").disabled = !running;
+  $("btnStop").disabled = !running;
+  $("btnOrganize").disabled = running;
+  $("btnResumeOrganize").disabled = running;
+  $("btnAssemble").disabled = running;
+}
+async function pollJob() {
+  const j = await api("/api/job/status");
+  const running = j.status === "running";
+  setJobButtons(running);
+  if (j.kind === "scan" || j.kind === "convert") {
+    const pct = j.total > 0 ? Math.round(100 * j.done / j.total) : 0;
+    $("jobBar").value = pct;
+    $("jobLabel").textContent =
+      `${j.status}: готово ${j.converted ?? j.done}/${j.total} · пропущено ${j.skipped_done || 0} · ошибок ${j.errors || 0}` +
+      (j.low_res_previews ? ` · low-res превью: ${j.low_res_previews}` : "") +
+      (j.current ? ` · ${j.current}` : "");
+    if (!running && j.result && j.kind === "scan") renderScan(j.result);
+    if (!running && j.result && j.kind === "convert") {
+      const r = j.result;
+      $("scanOut").classList.remove("hidden");
+      $("scanOut").textContent = `Конвертация: готово ${r.converted}, пропущено ${r.skipped_done}, ошибок ${r.errors}, low-res превью ${r.low_res_previews || 0}, внешний декодер: ${r.external_decoder_used}`;
+    }
+    if (!running && j.result && j.kind === "organize") {
+      $("orgOut").textContent = JSON.stringify(j.result, null, 2);
+      refreshPending();
+    }
+    if (!running && j.result && j.kind === "assemble") {
+      $("asmOut").textContent = JSON.stringify(j.result, null, 2);
+      if (j.result.target_root) { state.dbRoot = j.result.target_root; $("dbRootInput").value = state.dbRoot; }
+    }
+  } else if (j.kind === "organize" || j.kind === "assemble") {
+    if (!running && j.result) {
+      if (j.kind === "organize") { $("orgOut").textContent = JSON.stringify(j.result, null, 2); refreshPending(); }
+      if (j.kind === "assemble") {
+        $("asmOut").textContent = JSON.stringify(j.result, null, 2);
+        if (j.result.target_root) { state.dbRoot = j.result.target_root; $("dbRootInput").value = state.dbRoot; }
+      }
+    }
+  }
+}
+$("btnPause").addEventListener("click", () => postJson("/api/job/pause", {}));
+$("btnResume").addEventListener("click", () => postJson("/api/job/resume", {}));
+$("btnStop").addEventListener("click", () => postJson("/api/job/stop", {}));
+$("btnShutdown").addEventListener("click", async () => { await postJson("/api/shutdown", {}); document.body.innerHTML = "<p style='padding:24px'>RawCon остановлен. Окно можно закрывать.</p>"; });
+
+// --- stage 1 ---
+$("btnScan").addEventListener("click", async () => {
+  const source = $("sourceInput").value.trim();
+  if (!source) return;
+  state.source = source;
+  await postJson("/api/scan", { source });
+});
+function renderScan(r) {
+  state.scan = r;
+  const rows = (r.cameras || []).map(c =>
+    `<tr><td>${c.make || "?"} ${c.model || ""}</td><td>${c.shoots_estimate}</td><td>${c.counts.ARW}</td><td>${c.counts.CR2}</td><td>${c.counts.OTHER_RAW}</td><td>${c.counts.JPG}</td></tr>`).join("");
+  $("camStats").innerHTML = `<table><thead><tr><th>Камера</th><th>Съёмок (оценка)</th><th>ARW</th><th>CR2</th><th>Другие RAW</th><th>JPG (EXIF)</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="muted">Файлов: ${r.files} · отклонено JPG без EXIF: ${r.rejected_jpgs} · ошибок доступа: ${r.access_errors}</div>`;
+  const tb = $("treeBody");
+  tb.innerHTML = "";
+  function addNode(parent, node) {
+    const tr = document.createElement("tr");
+    const cb = document.createElement("input"); cb.type = "checkbox"; cb.dataset.rel = node.rel_path;
+    const td0 = document.createElement("td"); td0.appendChild(cb); tr.appendChild(td0);
+    [node.rel_path, node.own_raw_count, node.recursive_raw_count, (node.recursive_raw_bytes/1048576).toFixed(1)].forEach(v => {
+      const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+    (node.children || []).forEach(ch => addNode(tr, ch));
+  }
+  if (r.raw_tree) {
+    // Root is included when it holds RAW directly or has no children (server flag via counts).
+    if (r.raw_tree.own_raw_count > 0 || !(r.raw_tree.children || []).length) addNode(null, r.raw_tree);
+    else (r.raw_tree.children || []).forEach(ch => addNode(null, ch));
+  }
+}
+$("btnConvert").addEventListener("click", async () => {
+  const checked = [...document.querySelectorAll("#treeBody input[type=checkbox]:checked")].map(c => c.dataset.rel);
+  if (!checked.length) { alert("Отметьте папки с RAW в дереве."); return; }
+  await postJson("/api/convert", {
+    source: state.source || $("sourceInput").value.trim(),
+    dirs: checked,
+    profile: $("profileSelect").value,
+    use_external_decoder: $("chkExternal").checked,
+  });
+});
+
+// --- stage 2 ---
+async function refreshPending() {
+  const src = state.source || $("sourceInput").value.trim();
+  if (!src) return;
+  const p = await api("/api/organize/pending?source=" + encodeURIComponent(src));
+  const banner = $("pendingBanner");
+  if (p.pending) {
+    banner.style.display = "block";
+    banner.textContent = `Незавершённый перенос ${p.plan_id}: осталось ${p.remaining} из ${p.total} файлов.`;
+  } else {
+    banner.style.display = "none";
+  }
+}
+$("btnOrganize").addEventListener("click", async () => {
+  const mode = document.querySelector('input[name="orgMode"]:checked').value;
+  await postJson("/api/organize", {
+    source: state.source || $("sourceInput").value.trim(),
+    gap_minutes: parseInt($("gapInput").value || "90", 10),
+    mode: mode,
+  });
+});
+$("btnResumeOrganize").addEventListener("click", async () => {
+  await postJson("/api/organize", {
+    source: state.source || $("sourceInput").value.trim(),
+    gap_minutes: parseInt($("gapInput").value || "90", 10),
+    mode: "resume",
+  });
+});
+
+// --- stage 3 ---
+$("btnAssemble").addEventListener("click", async () => {
+  await postJson("/api/assemble", {
+    source: state.source || $("sourceInput").value.trim(),
+    target: $("targetInput").value.trim(),
+    profile: $("profileSelect").value,
+    deploy: $("chkDeploy").checked,
+    convert_missing: false,
+    gap_minutes: parseInt($("gapInput").value || "90", 10),
+  });
+});
+
+// --- search ---
+function dbParam() { return encodeURIComponent($("dbRootInput").value.trim()); }
+async function doSearch() {
+  const params = new URLSearchParams({
+    db_root: $("dbRootInput").value.trim(),
+    camera: $("fltCamera").value, year: $("fltYear").value.trim(),
+    month: $("fltMonth").value.trim(), q: $("fltQ").value.trim(),
+  });
+  const r = await api("/api/search?" + params.toString());
+  const sel = $("fltCamera");
+  const cur = sel.value;
+  sel.innerHTML = "<option value=\"\">Все</option>";
+  (r.cameras || []).forEach(c => {
+    const o = document.createElement("option"); o.value = c; o.textContent = c; sel.appendChild(o);
+  });
+  sel.value = cur;
+  $("sessList").innerHTML = "";
+  (r.sessions || []).forEach(s => {
+    const d = document.createElement("div");
+    d.className = "sess";
+    d.textContent = `${s.session_id} · ${s.date_folder} · ${s.camera_model || "?"} · кадров ${s.photo_count} · ${s.completeness_status}`;
+    d.addEventListener("click", () => renderSession(s));
+    $("sessList").appendChild(d);
+  });
+  $("searchInfo").textContent = r.error ? ("Ошибка: " + r.error) : `Съёмок найдено: ${(r.sessions || []).length}`;
+  if ((r.sessions || []).length) renderSession(r.sessions[0]);
+}
+$("btnSearch").addEventListener("click", doSearch);
+function renderSession(s) {
+  $("sessTitle").textContent = `${s.session_id} · ${s.relative_dir}`;
+  const box = $("thumbs");
+  box.innerHTML = "";
+  (s.photos || []).forEach(p => {
+    if (!p.derivative_path) return;
+    const fig = document.createElement("figure");
+    const img = document.createElement("img");
+    img.src = "/api/image?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id);
+    img.addEventListener("click", () => { $("modalImg").src = img.src; $("modal").style.display = "flex"; });
+    const cap = document.createElement("figcaption");
+    cap.textContent = `${p.filename || p.photo_id} ${p.derivative_width ? "· " + p.derivative_width + "×" + p.derivative_height : ""}`;
+    const btn = document.createElement("button");
+    btn.textContent = "Открыть оригинал";
+    btn.addEventListener("click", async () => {
+      const r = await postJson("/api/open-original", { photo_id: p.photo_id, db_root: $("dbRootInput").value.trim() });
+      if (r.error) alert(r.error);
+    });
+    fig.appendChild(img); fig.appendChild(cap); fig.appendChild(btn);
+    box.appendChild(fig);
+  });
+  if (!box.children.length) box.innerHTML = "<div class='muted'>Нет готовых Img для этой съёмки.</div>";
+}
+$("modal").addEventListener("click", () => { $("modal").style.display = "none"; });
+
+init();
+</script>
+</body>
+</html>
