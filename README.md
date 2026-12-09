@@ -51,7 +51,9 @@ target\release\rawcon.exe assemble --source D:\2026 --target E:\RawCon --deploy
 и Поиск/просмотр архива); CLI-подкоманды сохранены. Ограничения Rust v1 —
 JPEG-профили, RAW из embedded JPEG (или внешнего dcraw/darktable рядом
 с exe), без JXL/AVIF-энкода — см. `rust/README.md`. Python-версия собирается
-автономным `.\build_exe.ps1` (`dist\RawCon\RawCon.exe` + `runtime\`).
+автономным `.\build_exe.ps1` — собирает портативный узел в стиле оригинального
+PHOTON: `dist\RawCon\RawCon.exe` + `runtime\` + `.photon\photon.db` (инициализирована) +
+`config\` + `PHOTO\`.
 
 ## Тесты
 

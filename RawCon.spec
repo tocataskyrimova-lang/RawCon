@@ -1,9 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller onedir spec for RawCon.
+"""PyInstaller onedir spec for RawCon — same style as the original PHOTON.exe build.
 
 Produces dist/RawCon/RawCon.exe with all dependencies in dist/RawCon/runtime/
-(contents_directory="runtime"), windowed (console=False). The resulting
-folder runs without a system Python installation.
+(contents_directory="runtime"), windowed (console=False). Binary packages
+(rawpy, pillow_jxl, pillow_avif, PySide6, shiboken6) land as folders in
+runtime/ like the original; pure-Python packages (exifread, piexif, PIL
+plugins) stay inside PYZ.pyz only, again like the original PHOTON runtime.
+The resulting folder runs without a system Python installation.
 """
 
 from PyInstaller.utils.hooks import collect_all
@@ -12,7 +15,7 @@ datas = []
 binaries = []
 hiddenimports = []
 
-for _pkg in ("rawpy", "pillow_jxl", "pillow_avif", "piexif", "exifread", "PySide6", "shiboken6"):
+for _pkg in ("rawpy", "pillow_jxl", "pillow_avif", "PySide6", "shiboken6"):
     try:
         _d, _b, _h = collect_all(_pkg)
         datas += _d
@@ -41,7 +44,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["cupy"],
+    excludes=["cupy", "setuptools"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

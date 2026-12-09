@@ -16,6 +16,7 @@ rust/target/
 .photon_out/
 /Img/
 .photon_work.sqlite
+.rawcon.lock
 *.db
 *.db-wal
 *.db-shm
