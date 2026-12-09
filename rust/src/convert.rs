@@ -5,7 +5,7 @@
 //! embedded JPEG preview (TIFF JPEGInterchangeFormat). Full RAW development
 //! (LibRaw parity) and JXL/AVIF encoding are explicit unsupported errors.
 
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -23,21 +23,26 @@ pub struct Profile {
     pub ext: &'static str,
     pub quality: u8,
     pub long_edge: Option<u32>,
+    pub note: &'static str,
 }
 
 pub fn spec_for(profile_id: &str, quality: Option<u8>, long_edge: Option<u32>) -> Result<Profile, String> {
     let base = match profile_id {
-        "UNIVERSAL" => Profile { id: "UNIVERSAL".into(), ext: "jpg", quality: 85, long_edge: Some(2560) },
-        "QUALITY" => Profile { id: "QUALITY".into(), ext: "jpg", quality: 90, long_edge: Some(2560) },
-        "BALANCED" | "COMPACT" => {
-            return Err(format!(
-                "profile {profile_id} (JXL) is not supported by the Rust v1 converter; use UNIVERSAL/QUALITY (JPEG)"
-            ))
-        }
+        "UNIVERSAL" => Profile { id: "UNIVERSAL".into(), ext: "jpg", quality: 85, long_edge: Some(2560), note: "" },
+        "QUALITY" => Profile { id: "QUALITY".into(), ext: "jpg", quality: 90, long_edge: Some(2560), note: "" },
+        // JXL encoder is not available in the Rust build: BALANCED/COMPACT
+        // fall back to high-quality JPEG instead of failing the CLI default.
+        "BALANCED" | "COMPACT" => Profile {
+            id: profile_id.into(),
+            ext: "jpg",
+            quality: 90,
+            long_edge: Some(2560),
+            note: "JPEG fallback q90 (JXL encoder not available in Rust build)",
+        },
         "ALTERNATIVE" => {
             return Err("profile ALTERNATIVE (AVIF) is not supported by the Rust v1 converter; use UNIVERSAL/QUALITY (JPEG)".into())
         }
-        "INSTANT" => Profile { id: "INSTANT".into(), ext: "jpg", quality: 92, long_edge: None },
+        "INSTANT" => Profile { id: "INSTANT".into(), ext: "jpg", quality: 92, long_edge: None, note: "" },
         other => return Err(format!("Unknown profile: {other}")),
     };
     Ok(Profile {
@@ -61,6 +66,7 @@ pub struct ConvertStats {
     pub low_res_previews: usize,
     pub stopped: bool,
     pub external_decoder_used: bool,
+    pub profile_note: String,
     pub error_messages: Vec<String>,
 }
 
@@ -82,25 +88,46 @@ pub fn find_external_decoder() -> Option<PathBuf> {
     find_external_decoder_in(dir)
 }
 
+fn no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+}
+
 fn decode_with_external(src: &Path, exe: &Path) -> Option<DynamicImage> {
-    let name = exe.file_name().unwrap().to_string_lossy().to_lowercase();
+    let name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     if name.contains("dcraw") {
-        let out = std::process::Command::new(exe)
-            .args(["-e", "-c"])
+        // Develop to 8-bit TIFF (NOT -e, which only extracts the preview).
+        let tmp = std::env::temp_dir().join(format!("rawcon_dcraw_{}.tif", std::process::id()));
+        let mut cmd = std::process::Command::new(exe);
+        no_window(&mut cmd);
+        let out = cmd
+            .args(["-w", "-o", "1", "-q", "3", "-T", "-Z"])
+            .arg(tmp.to_string_lossy().to_string())
             .arg(src)
             .output()
             .ok()?;
-        if out.status.success() && !out.stdout.is_empty() {
-            return image::load_from_memory(&out.stdout).ok();
-        }
-        return None;
+        let img = if out.status.success() || tmp.exists() {
+            image::open(&tmp).ok()
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&tmp);
+        return img;
     }
     if name.contains("darktable") {
         let tmp = std::env::temp_dir().join(format!(
             "rawcon_dt_{}.jpg",
             std::process::id()
         ));
-        let out = std::process::Command::new(exe).arg(src).arg(&tmp).output().ok()?;
+        let mut cmd = std::process::Command::new(exe);
+        no_window(&mut cmd);
+        let out = cmd.arg(src).arg(&tmp).output().ok()?;
         let img = if out.status.success() || tmp.exists() {
             image::open(&tmp).ok()
         } else {
@@ -187,6 +214,9 @@ pub fn convert_files_ctrl(
     control: Option<JobControl>,
     use_external_decoder: bool,
 ) -> ConvertStats {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
     let external = if use_external_decoder {
         find_external_decoder()
     } else {
@@ -200,12 +230,12 @@ pub fn convert_files_ctrl(
     let sig = profile_sig(profile);
     let mut stats = ConvertStats::default();
     stats.external_decoder_used = external.is_some();
+    stats.profile_note = profile.note.to_string();
     let total = files.len();
     if let Some(c) = &control {
-        c.total.store(total, std::sync::atomic::Ordering::Relaxed);
-        c.done.store(0, std::sync::atomic::Ordering::Relaxed);
+        c.total.store(total, Ordering::Relaxed);
+        c.done.store(0, Ordering::Relaxed);
     }
-    let mut done = 0usize;
 
     // Clean stale tmp files in target Img dirs.
     let mut out_dirs: Vec<PathBuf> = Vec::new();
@@ -226,19 +256,18 @@ pub fn convert_files_ctrl(
         }
     }
 
+    struct Task {
+        src: PathBuf,
+        rel: String,
+        size: u64,
+        mtime_ns: i128,
+        out_path: PathBuf,
+    }
+
+    // Main-thread precompute: stat + journal skip check.
+    let mut tasks: Vec<Task> = Vec::new();
+    let mut done_pre = 0usize;
     for src in files {
-        if let Some(c) = &control {
-            if c.is_stopped() {
-                stats.stopped = true;
-                break;
-            }
-            c.wait_if_paused();
-            if c.is_stopped() {
-                stats.stopped = true;
-                break;
-            }
-            c.set_current(&src.to_string_lossy());
-        }
         let md = match std::fs::metadata(src) {
             Ok(m) => m,
             Err(e) => {
@@ -246,10 +275,7 @@ pub fn convert_files_ctrl(
                 if stats.error_messages.len() < 20 {
                     stats.error_messages.push(format!("{}: {e}", src.display()));
                 }
-                done += 1;
-                if let Some(p) = progress.as_deref_mut() {
-                    p(done, total);
-                }
+                done_pre += 1;
                 continue;
             }
         };
@@ -258,8 +284,16 @@ pub fn convert_files_ctrl(
         let rel = src
             .strip_prefix(source_root)
             .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| src.file_name().unwrap().to_string_lossy().to_string());
-        let out_path = out_dir_for(src).join(format!("{}.{}", src.file_stem().unwrap().to_string_lossy(), profile.ext));
+            .unwrap_or_else(|_| {
+                src.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            });
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let out_path = out_dir_for(src).join(format!("{stem}.{}", profile.ext));
         if journal
             .is_conversion_done(&rel, size, mtime_ns, &sig)
             .unwrap_or(None)
@@ -271,106 +305,185 @@ pub fn convert_files_ctrl(
             if let Ok(m) = std::fs::metadata(&out_path) {
                 stats.bytes_out += m.len();
             }
-            done += 1;
-            if let Some(p) = progress.as_deref_mut() {
-                p(done, total);
-            }
+            done_pre += 1;
             continue;
         }
-
-        let result = (|| -> Result<(u64, bool), String> {
-            std::fs::create_dir_all(out_path.parent().unwrap()).map_err(|e| e.to_string())?;
-            let meta = exif::extract_metadata(src);
-            let decoded = decode_source(src, &meta, external.as_deref())?;
-            let (dw, dh) = decoded.dimensions();
-            let src_ext = src
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-                .unwrap_or_default();
-            // Task 3: RAW embedded-preview resolution control (<2000px long side).
-            let low_res = RAW_EXTS.contains(&src_ext.as_str()) && dw.max(dh) < 2000;
-            let img = correct_orientation(decoded, meta.orientation);
-            let img = resize_long_edge(img, profile.long_edge);
-            let uniq = format!(
-                "{}{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            );
-            let tmp = out_path.parent().unwrap().join(format!(
-                ".{}.{}.tmp",
-                src.file_stem().unwrap().to_string_lossy(),
-                &uniq[uniq.len().saturating_sub(8)..]
-            ));
-            // Encode to memory, inject base EXIF (Orientation reset to 1),
-            // then write the tmp file for verification.
-            let mut cursor = Cursor::new(Vec::<u8>::new());
-            {
-                let mut enc =
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, profile.quality);
-                if let Err(e) = enc.encode_image(&img) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(e.to_string());
-                }
-            }
-            let jpeg_bytes = exif::inject_into_jpeg(cursor.into_inner(), &meta);
-            if let Err(e) = std::fs::write(&tmp, &jpeg_bytes) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.to_string());
-            }
-            // Verify: full decode + non-empty (no content hashing).
-            let verified = (|| -> Result<u64, String> {
-                let m = std::fs::metadata(&tmp).map_err(|e| e.to_string())?;
-                if m.len() == 0 {
-                    return Err("empty output".into());
-                }
-                let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
-                let v = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-                let _ = v.dimensions();
-                Ok(m.len())
-            })();
-            match verified {
-                Ok(out_size) => {
-                    std::fs::rename(&tmp, &out_path).map_err(|e| e.to_string())?;
-                    let out_rel = out_path
-                        .strip_prefix(source_root)
-                        .map(|r| r.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_else(|_| out_path.to_string_lossy().replace('\\', "/"));
-                    let _ = journal.mark_conversion_done(&rel, size, mtime_ns, &sig, &out_rel, None);
-                    Ok((out_size, low_res))
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    Err(e)
-                }
-            }
-        })();
-
-        match result {
-            Ok((out_size, low_res)) => {
-                stats.converted += 1;
-                stats.bytes_in += size;
-                stats.bytes_out += out_size;
-                if low_res {
-                    stats.low_res_previews += 1;
-                }
-            }
-            Err(e) => {
-                stats.errors += 1;
-                if stats.error_messages.len() < 20 {
-                    stats.error_messages.push(format!("{}: {e}", src.display()));
-                }
-            }
-        }
-        done += 1;
-        if let Some(p) = progress.as_deref_mut() {
-            p(done, total);
-        }
-        let _ = std::io::stdout().flush();
+        tasks.push(Task { src: src.clone(), rel, size, mtime_ns, out_path });
     }
+
+    struct Counters {
+        converted: AtomicUsize,
+        errors: AtomicUsize,
+        bytes_in: AtomicUsize,
+        bytes_out: AtomicUsize,
+        low_res: AtomicUsize,
+        done: AtomicUsize,
+        stopped: AtomicBool,
+        messages: Mutex<Vec<String>>,
+    }
+    let counters = Arc::new(Counters {
+        converted: AtomicUsize::new(0),
+        errors: AtomicUsize::new(0),
+        bytes_in: AtomicUsize::new(0),
+        bytes_out: AtomicUsize::new(0),
+        low_res: AtomicUsize::new(0),
+        done: AtomicUsize::new(done_pre),
+        stopped: AtomicBool::new(false),
+        messages: Mutex::new(stats.error_messages.clone()),
+    });
+    let journal_arc = Arc::new(Mutex::new(
+        journal.reopen().unwrap_or_else(|_| {
+            // Journal path is known-good (caller opened it); panic is visible in tests.
+            panic!("cannot reopen work journal for parallel conversion")
+        }),
+    ));
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .max(1);
+
+    std::thread::scope(|scope| {
+        for _wid in 0..workers {
+            let counters = counters.clone();
+            let journal_arc = journal_arc.clone();
+            let next_idx = next_idx.clone();
+            let control = control.clone();
+            let external = external.clone();
+            let sig_ref = &sig;
+            let tasks_ref = &tasks;
+            scope.spawn(move || loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= tasks_ref.len() {
+                    break;
+                }
+                if let Some(c) = &control {
+                    if c.is_stopped() {
+                        counters.stopped.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    c.wait_if_paused();
+                    if c.is_stopped() {
+                        counters.stopped.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    c.set_current(&tasks_ref[idx].src.to_string_lossy());
+                }
+                let task = &tasks_ref[idx];
+                let result = (|| -> Result<(u64, bool), String> {
+                    std::fs::create_dir_all(task.out_path.parent().unwrap()).map_err(|e| e.to_string())?;
+                    let meta = exif::extract_metadata(&task.src);
+                    let decoded = decode_source(&task.src, &meta, external.as_deref())?;
+                    let (dw, dh) = decoded.dimensions();
+                    let src_ext = task
+                        .src
+                        .extension()
+                        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                        .unwrap_or_default();
+                    let low_res = RAW_EXTS.contains(&src_ext.as_str()) && dw.max(dh) < 2000;
+                    let img = correct_orientation(decoded, meta.orientation);
+                    let img = resize_long_edge(img, profile.long_edge);
+                    let uniq = format!(
+                        "{}{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0)
+                    );
+                    let stem = task
+                        .src
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let tmp = task.out_path.parent().unwrap().join(format!(
+                        ".{}.{}.tmp",
+                        stem,
+                        &uniq[uniq.len().saturating_sub(8)..]
+                    ));
+                    let mut cursor = Cursor::new(Vec::<u8>::new());
+                    {
+                        let mut enc =
+                            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, profile.quality);
+                        if let Err(e) = enc.encode_image(&img) {
+                            return Err(e.to_string());
+                        }
+                    }
+                    let jpeg_bytes = exif::inject_into_jpeg(cursor.into_inner(), &meta);
+                    if let Err(e) = std::fs::write(&tmp, &jpeg_bytes) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e.to_string());
+                    }
+                    let verified = (|| -> Result<u64, String> {
+                        let m = std::fs::metadata(&tmp).map_err(|e| e.to_string())?;
+                        if m.len() == 0 {
+                            return Err("empty output".into());
+                        }
+                        let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+                        let v = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+                        let _ = v.dimensions();
+                        Ok(m.len())
+                    })();
+                    match verified {
+                        Ok(out_size) => {
+                            std::fs::rename(&tmp, &task.out_path).map_err(|e| e.to_string())?;
+                            let out_rel = task
+                                .out_path
+                                .strip_prefix(source_root)
+                                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                .unwrap_or_else(|_| task.out_path.to_string_lossy().replace('\\', "/"));
+                            {
+                                let j = journal_arc.lock().unwrap();
+                                let _ = j.mark_conversion_done(
+                                    &task.rel, task.size, task.mtime_ns, sig_ref, &out_rel, None,
+                                );
+                            }
+                            Ok((out_size, low_res))
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            Err(e)
+                        }
+                    }
+                })();
+                match result {
+                    Ok((out_size, low_res)) => {
+                        counters.converted.fetch_add(1, Ordering::Relaxed);
+                        counters.bytes_in.fetch_add(task.size as usize, Ordering::Relaxed);
+                        counters.bytes_out.fetch_add(out_size as usize, Ordering::Relaxed);
+                        if low_res {
+                            counters.low_res.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(e) => {
+                        counters.errors.fetch_add(1, Ordering::Relaxed);
+                        let mut msgs = counters.messages.lock().unwrap();
+                        if msgs.len() < 20 {
+                            msgs.push(format!("{}: {e}", task.src.display()));
+                        }
+                    }
+                }
+                counters.done.fetch_add(1, Ordering::Relaxed);
+                if let Some(c) = &control {
+                    c.bump_done();
+                }
+            });
+        }
+    });
+
+    stats.converted = counters.converted.load(Ordering::Relaxed);
+    stats.errors += counters.errors.load(Ordering::Relaxed);
+    stats.bytes_in += counters.bytes_in.load(Ordering::Relaxed) as u64;
+    stats.bytes_out += counters.bytes_out.load(Ordering::Relaxed) as u64;
+    stats.low_res_previews = counters.low_res.load(Ordering::Relaxed);
+    stats.stopped = counters.stopped.load(Ordering::Relaxed)
+        || control.as_ref().map(|c| c.is_stopped()).unwrap_or(false);
+    stats.error_messages = counters.messages.lock().unwrap().clone();
     let _ = t0;
+    if let Some(p) = progress.as_deref_mut() {
+        p(total, total);
+    }
     stats
 }
 

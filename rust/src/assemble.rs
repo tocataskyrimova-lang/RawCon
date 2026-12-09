@@ -84,7 +84,7 @@ fn converted_for(src: &Path) -> Option<PathBuf> {
             continue;
         }
         for ext in [".jxl", ".jpg", ".jpeg", ".avif", ".tif", ".tiff", ".png"] {
-            let cand = d.join(format!("{}{}", src.file_stem().unwrap().to_string_lossy(), ext));
+            let cand = d.join(format!("{}{}", src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), ext));
             if cand.exists() && cand.canonicalize().ok() != src.canonicalize().ok() {
                 return Some(cand);
             }
@@ -183,6 +183,28 @@ fn allocate_session_id(conn: &Connection, first_digest: &str, last_digest: &str)
     Ok((format!("SHOOT_{short}"), short, fp))
 }
 
+fn dominant_camera(conn: &Connection, sid: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT camera_model FROM photos WHERE session_id=?1 AND camera_model IS NOT NULL GROUP BY camera_model ORDER BY COUNT(*) DESC LIMIT 1",
+        params![sid],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .filter(|s| !s.is_empty())
+}
+
+fn update_session_camera(conn: &Connection, sid: &str) -> rusqlite::Result<()> {
+    if let Some(cam) = dominant_camera(conn, sid) {
+        conn.execute(
+            "UPDATE sessions SET camera_model=?1 WHERE session_id=?2",
+            params![cam, sid],
+        )?;
+    }
+    Ok(())
+}
+
 fn create_session(
     conn: &Connection,
     cl: &[(String, String, Option<String>)], // (photo_id, digest, capture)
@@ -220,6 +242,7 @@ fn create_session(
             params![sid, (i + 1) as i64, pid],
         )?;
     }
+    update_session_camera(conn, &sid)?;
     Ok(SessRow {
         session_id: sid,
         started_at: cl.first().and_then(|c| c.2.clone()),
@@ -259,6 +282,7 @@ fn attach_to_existing(
             params![fp, first.0, last.0, first.1, last.1, rows.len() as i64, now_iso(), target_sid],
         )?;
     }
+    update_session_camera(conn, target_sid)?;
     Ok(())
 }
 
@@ -404,7 +428,7 @@ pub fn assemble(
     let db_path = target_root.join(".photon").join("photon.db");
     let conn = open_db(&db_path).map_err(|e| e.to_string())?;
 
-    let vol_info = inspect_path_volume(&source_root);
+    let vol_info = inspect_path_volume(&source_root, true);
     let (volume_id, vol_status) = register_or_match(&conn, &vol_info).map_err(|e| e.to_string())?;
     if ["UNKNOWN", "OFFLINE", "IDENTITY_CONFLICT"].contains(&vol_status.as_str()) {
         return Err(format!("Source volume {volume_id} is blocked: {vol_status}"));
@@ -477,7 +501,7 @@ pub fn assemble(
         .iter()
         .map(|c| AssocCand {
             photo_id: c.photo_id.clone(),
-            filename: c.file.path.file_name().unwrap().to_string_lossy().to_string(),
+            filename: c.file.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             capture_time: c.file.capture_time.clone(),
             camera_model: c.file.camera_model.clone(),
             frame_number: c.file.frame_number,
@@ -559,7 +583,7 @@ pub fn assemble(
              ON CONFLICT(volume_id,relative_path) DO UPDATE SET photo_id=excluded.photo_id,file_size=excluded.file_size,mtime_ns=excluded.mtime_ns,status='ONLINE',last_seen_at=excluded.last_seen_at",
             params![
                 pid, volume_id, c.volume_rel,
-                c.file.path.file_name().unwrap().to_string_lossy().to_string(),
+                c.file.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
                 c.file.size as i64, c.file.mtime_ns as i64, now,
             ],
         )
@@ -642,7 +666,7 @@ pub fn assemble(
                 continue;
             };
 
-        let task = (|| -> Result<(), String> {
+        let task = (|| -> Result<Option<bool>, String> {
             let prow: Option<(String, String, String, Option<String>, Option<i64>, Option<String>)> = conn
                 .query_row(
                     "SELECT p.session_id, s.short_id, s.relative_dir, p.capture_time, p.frame_seq, p.frame_id
@@ -653,14 +677,14 @@ pub fn assemble(
                 .optional()
                 .map_err(|e| e.to_string())?;
             let Some((session_id, short_id, relative_dir, capture_time, frame_seq, frame_id)) = prow else {
-                return Ok(());
+                return Ok(None);
             };
             touched.insert(session_id.clone());
 
             let deriv_rel_src = deriv_src
                 .strip_prefix(&source_root)
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| deriv_src.file_name().unwrap().to_string_lossy().to_string());
+                .unwrap_or_else(|_| deriv_src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
             let dmd = std::fs::metadata(&deriv_src).map_err(|e| e.to_string())?;
             let deriv_digest = stat_digest(
                 &deriv_rel_src,
@@ -679,7 +703,7 @@ pub fn assemble(
             let mut restore_rel: Option<String> = None;
             if let Some(rel) = &existing {
                 if target_root.join(rel).exists() {
-                    return Ok(());
+                    return Ok(Some(false));
                 }
                 restore_rel = Some(rel.clone());
             }
@@ -768,19 +792,13 @@ pub fn assemble(
                 )
                 .map_err(|e| e.to_string())?;
             }
-            Ok(())
+            Ok(Some(true))
         })();
 
         match task {
-            Ok(()) => {
-                // Distinguish copied vs already-existing by checking the row's
-                // verified_at is not available here; count via stats heuristic:
-                // (the task fn returns Ok for both skip and copy paths; copied
-                //  is incremented when a derivative file appeared this run is
-                //  approximated by re-querying existence is overkill — instead
-                //  tasks above return Ok(()) for skips too, so recount below.)
-                let _ = done_idx;
-            }
+            Ok(Some(true)) => derivatives_copied += 1,
+            Ok(Some(false)) => derivatives_existing += 1,
+            Ok(None) => derivatives_skipped += 1,
             Err(e) => {
                 errors += 1;
                 if error_messages.len() < 20 {
@@ -792,12 +810,10 @@ pub fn assemble(
             p(done_idx + 1, total_tasks);
         }
     }
-    // Recount derivative outcomes from DB for accurate stats.
-    derivatives_copied = conn
+    // Total rows in DB (informational); copied/existing above are this run only.
+    let derivatives_total: usize = conn
         .query_row("SELECT COUNT(*) FROM derivatives", [], |r| r.get::<_, i64>(0))
         .unwrap_or(0) as usize;
-    derivatives_existing = 0;
-    let _ = derivatives_existing;
 
     // Completeness + session.json for touched sessions.
     for sid in &touched {
@@ -824,6 +840,7 @@ pub fn assemble(
         } else {
             "PARTIAL"
         };
+        update_session_camera(&conn, sid).ok();
         conn.execute(
             "UPDATE sessions SET completeness_status=?1, photo_count=?2 WHERE session_id=?3",
             params![status, total_p, sid],
@@ -848,7 +865,9 @@ pub fn assemble(
         "photos_new": photos_new,
         "photos_existing": photos_existing,
         "locations_added": locations_added,
-        "derivatives_total_in_db": derivatives_copied,
+        "derivatives_copied": derivatives_copied,
+        "derivatives_registered_existing": derivatives_existing,
+        "derivatives_total_in_db": derivatives_total,
         "derivatives_skipped": derivatives_skipped,
         "errors": errors,
         "error_messages": error_messages,
@@ -922,4 +941,64 @@ fn write_session_manifest(conn: &Connection, target_root: &Path, session_id: &st
 #[allow(dead_code)]
 fn _unused(_p: &Path) -> bool {
     is_organized_img_dir(_p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn write_jpg_with_exif(path: &Path, capture: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        // Hash-noise frame: incompressible enough to pass the 15 KiB raster minimum.
+        let img = image::RgbImage::from_fn(480, 320, |x, y| {
+            let h = (x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263))) ^ 0x9E3779B9;
+            image::Rgb([((h >> 16) & 0xFF) as u8, ((h >> 8) & 0xFF) as u8, (h & 0xFF) as u8])
+        });
+        let mut cur = Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 90);
+        enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+        let meta = crate::exif::Meta {
+            make: Some("Canon".into()),
+            model: Some("EOS R5".into()),
+            capture_time: Some(capture.to_string()),
+            orientation: 6, // written value must reset to 1 in the file; parses back as 1
+            ..Default::default()
+        };
+        std::fs::write(path, crate::exif::inject_into_jpeg(cur.into_inner(), &meta)).unwrap();
+    }
+
+    #[test]
+    fn assemble_populates_camera_model_and_run_stats() {
+        let base = std::env::temp_dir().join(format!("rawcon-assemble-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let target = base.join("node");
+        write_jpg_with_exif(&src.join("a").join("DSC0001.jpg"), "2026-01-15 10:00:00");
+        write_jpg_with_exif(&src.join("a").join("DSC0002.jpg"), "2026-01-15 10:30:00");
+
+        let stats = assemble(&src, &target, "UNIVERSAL", false, false, 90, None).unwrap();
+        assert_eq!(stats["errors"], 0, "{stats}");
+        assert_eq!(stats["photos_new"], 2, "{stats}");
+        assert_eq!(stats["derivatives_copied"], 2, "{stats}");
+        assert_eq!(stats["derivatives_registered_existing"], 0, "{stats}");
+        assert_eq!(stats["derivatives_total_in_db"], 2, "{stats}");
+
+        let conn = Connection::open(target.join(".photon").join("photon.db")).unwrap();
+        let cam: Option<String> = conn
+            .query_row("SELECT camera_model FROM sessions LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cam.as_deref(), Some("EOS R5"));
+        drop(conn);
+
+        // Second run: nothing copied, both derivatives already registered.
+        let stats2 = assemble(&src, &target, "UNIVERSAL", false, false, 90, None).unwrap();
+        assert_eq!(stats2["photos_new"], 0, "{stats2}");
+        assert_eq!(stats2["derivatives_copied"], 0, "{stats2}");
+        assert_eq!(stats2["derivatives_registered_existing"], 2, "{stats2}");
+        assert_eq!(stats2["derivatives_total_in_db"], 2, "{stats2}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -149,7 +149,6 @@ pub fn serve_listener(listener: TcpListener, state: Arc<AppState>, shutdown: Arc
 pub fn open_browser(url: &str) {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
         let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
@@ -413,6 +412,7 @@ fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<At
         ("POST", "/api/scan") => handle_scan(&mut stream, state, &req.body),
         ("POST", "/api/convert") => handle_convert(&mut stream, state, &req.body),
         ("POST", "/api/organize") => handle_organize(&mut stream, state, &req.body),
+        ("POST", "/api/organize/preview") => handle_organize_preview(&mut stream, state, &req.body),
         ("GET", "/api/organize/pending") => handle_pending(&mut stream, state, &req.query),
         ("POST", "/api/assemble") => handle_assemble(&mut stream, state, &req.body),
         ("GET", "/api/search") => handle_search(&mut stream, state, &req.query),
@@ -436,7 +436,7 @@ fn scan_json(result: &crate::scanner::ScanResult) -> serde_json::Value {
         })).collect::<Vec<_>>(),
         "raw_tree": result.raw_tree.as_ref().map(crate::scanner::tree_to_json),
         "raw_files": result.files.iter().filter(|f| f.kind == Kind::Raw)
-            .map(|f| serde_json::json!({"path": f.path.to_string_lossy(), "rel_path": f.rel_path}))
+            .map(|f| serde_json::json!({"path": f.path.to_string_lossy(), "rel_path": f.rel_path, "size": f.size}))
             .collect::<Vec<_>>(),
     })
 }
@@ -597,6 +597,30 @@ fn handle_pending(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap
     }
 }
 
+fn handle_organize_preview(stream: &mut TcpStream, _state: &Arc<AppState>, body: &[u8]) -> std::io::Result<()> {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+    let Some(source) = json_str(&v, "source").map(PathBuf::from) else {
+        return respond_json(stream, 400, &err_json("source is required"));
+    };
+    if !source.exists() {
+        return respond_json(stream, 400, &err_json("source not found"));
+    }
+    let target = json_str(&v, "target").map(PathBuf::from);
+    let gap = v.get("gap_minutes").and_then(|x| x.as_i64()).unwrap_or(90);
+    let org = crate::organize::Organizer::new(&source, target.as_deref(), gap);
+    let plan = org.build_plan_persist(None, false);
+    respond_json(stream, 200, &serde_json::json!({
+        "plan_id": plan.plan_id,
+        "shoots": plan.shoots.iter().map(|s| serde_json::json!({
+            "session_id": s.session_id, "rel_dir": s.rel_dir,
+            "started_at": s.started_at, "ended_at": s.ended_at,
+        })).collect::<Vec<_>>(),
+        "items": plan.items.iter().map(|i| serde_json::json!({
+            "src": i.src.to_string_lossy(), "dst": i.dst.to_string_lossy(), "kind": i.kind,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
 fn handle_assemble(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -> std::io::Result<()> {
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     let (Some(source), Some(target)) = (
@@ -707,7 +731,7 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
     }
     psql.push_str(" ORDER BY s.started_at DESC");
 
-    let mut sessions: Vec<serde_json::Value> = Vec::new();
+    let sessions: Vec<serde_json::Value>;
     {
         let mut st2 = match conn.prepare(&psql) {
             Ok(s) => s,
@@ -881,28 +905,15 @@ fn handle_open_original(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u
 }
 
 fn open_path_in_explorer(path: &Path) {
+    // Highlight the file in Explorer instead of opening it in the
+    // associated app (ShellExecute "open" would launch the RAW viewer).
+    let mut cmd = std::process::Command::new("explorer");
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                wide.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-            );
-        }
-        return;
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    #[allow(unreachable_code)]
-    {
-        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
-    }
+    let _ = cmd.arg(format!("/select,\"{}\"", path.display())).spawn();
 }
 
 #[cfg(test)]

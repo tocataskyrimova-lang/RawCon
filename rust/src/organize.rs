@@ -49,7 +49,7 @@ fn converted_for(src: &Path) -> Option<PathBuf> {
             continue;
         }
         for ext in [".jxl", ".jpg", ".jpeg", ".avif", ".tif", ".tiff", ".png"] {
-            let cand = d.join(format!("{}{}", src.file_stem().unwrap().to_string_lossy(), ext));
+            let cand = d.join(format!("{}{}", src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), ext));
             if cand.exists() && cand.canonicalize().ok() != src.canonicalize().ok() {
                 return Some(cand);
             }
@@ -68,7 +68,7 @@ fn allocate_shoot_id(first_cand: &LightFile, taken: &mut HashSet<String>) -> Str
         "{}|{}|{}",
         first_cand.camera_model.clone().unwrap_or_default(),
         ct,
-        first_cand.path.file_stem().unwrap().to_string_lossy()
+        first_cand.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
     );
     let hex4 = blake_hex_short(seed.as_bytes(), 4);
     let base = format!("SHOOT_{yyyymmdd}_{hhmm}_{hex4}");
@@ -129,6 +129,10 @@ impl Organizer {
     }
 
     pub fn build_plan(&self, plan_id: Option<String>) -> OrganizePlan {
+        self.build_plan_persist(plan_id, true)
+    }
+
+    pub fn build_plan_persist(&self, plan_id: Option<String>, persist: bool) -> OrganizePlan {
         let scan = scan_light_with(
             &self.source_root,
             self.gap_minutes,
@@ -142,7 +146,7 @@ impl Organizer {
             .iter()
             .map(|f| AssocCand {
                 photo_id: f.photo_id.clone(),
-                filename: f.path.file_name().unwrap().to_string_lossy().to_string(),
+                filename: f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
                 capture_time: f.capture_time.clone(),
                 camera_model: f.camera_model.clone(),
                 frame_number: f.frame_number,
@@ -224,13 +228,13 @@ impl Organizer {
         let mut used_dst: HashSet<PathBuf> = HashSet::new();
         let mut used_conv: HashSet<PathBuf> = HashSet::new();
 
-        let mut unique_dst = |dst: PathBuf, used: &mut HashSet<PathBuf>| -> PathBuf {
+        let unique_dst = |dst: PathBuf, used: &mut HashSet<PathBuf>| -> PathBuf {
             let mut cand = dst.clone();
             let mut n = 1;
             while used.contains(&cand) {
                 cand = dst.with_file_name(format!(
                     "{}_{}{}",
-                    dst.file_stem().unwrap().to_string_lossy(),
+                    dst.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
                     n,
                     dst.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default()
                 ));
@@ -278,13 +282,13 @@ impl Organizer {
                 let unit = &units[ui];
                 if let Some(ri) = unit.raw {
                     let raw = &files[ri];
-                    let dst = unique_dst(base.join("Оригиналы").join(&raw.path.file_name().unwrap().to_string_lossy().to_string()), &mut used_dst);
+                    let dst = unique_dst(base.join("Оригиналы").join(&raw.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
                     if raw.path.canonicalize().ok() != dst.canonicalize().ok() {
                         items.push(OrganizeItem { src: raw.path.clone(), dst, kind: "raw".into() });
                     }
                     if let Some(conv) = converted_for(&raw.path) {
                         if used_conv.insert(conv.clone()) {
-                            let dst_img = unique_dst(base.join("Img").join(conv.file_name().unwrap().to_string_lossy().to_string()), &mut used_dst);
+                            let dst_img = unique_dst(base.join("Img").join(conv.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
                             if conv.canonicalize().ok() != dst_img.canonicalize().ok() {
                                 items.push(OrganizeItem { src: conv, dst: dst_img, kind: "img".into() });
                             }
@@ -293,7 +297,7 @@ impl Organizer {
                 }
                 for &ji in &unit.jpgs {
                     let jpg = &files[ji];
-                    let dst = unique_dst(base.join("Img").join(jpg.path.file_name().unwrap().to_string_lossy().to_string()), &mut used_dst);
+                    let dst = unique_dst(base.join("Img").join(jpg.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
                     if jpg.path.canonicalize().ok() != dst.canonicalize().ok() {
                         items.push(OrganizeItem { src: jpg.path.clone(), dst, kind: "jpg".into() });
                     }
@@ -301,7 +305,7 @@ impl Organizer {
                         if conv.canonicalize().ok() != jpg.path.canonicalize().ok()
                             && used_conv.insert(conv.clone())
                         {
-                            let dst_img = unique_dst(base.join("Img").join(conv.file_name().unwrap().to_string_lossy().to_string()), &mut used_dst);
+                            let dst_img = unique_dst(base.join("Img").join(conv.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
                             if conv.canonicalize().ok() != dst_img.canonicalize().ok() {
                                 items.push(OrganizeItem { src: conv, dst: dst_img, kind: "img".into() });
                             }
@@ -316,7 +320,9 @@ impl Organizer {
             .iter()
             .map(|i| (i.src.to_string_lossy().to_string(), i.dst.to_string_lossy().to_string(), i.kind.clone()))
             .collect();
-        self.journal.create_move_plan(&plan_id, &rows).expect("persist move plan");
+        if persist {
+            self.journal.create_move_plan(&plan_id, &rows).expect("persist move plan");
+        }
         OrganizePlan { plan_id, items, shoots }
     }
 
@@ -400,12 +406,45 @@ impl Organizer {
         }
         let remaining = self.journal.plan_stats(&pid).1;
         let pending_remaining = self.journal.plan_stats(&pid).0 - remaining;
+        // On full success, prune emptied source subdirectories bottom-up
+        // (never source_root itself or organized target folders).
+        let mut removed_empty_dirs = 0usize;
+        if errors == 0 && pending_remaining == 0 {
+            let mut dirs: Vec<PathBuf> = rows
+                .iter()
+                .filter_map(|r| Path::new(&r.src_path).parent().map(|p| p.to_path_buf()))
+                .collect();
+            dirs.sort();
+            dirs.dedup();
+            dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+            for d in dirs {
+                if d == self.source_root {
+                    continue;
+                }
+                if let Ok(rel) = d.strip_prefix(&self.target_root) {
+                    let first = rel
+                        .components()
+                        .next()
+                        .map(|c| c.as_os_str().to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let is_year = first.len() == 4 && first.chars().all(|c| c.is_ascii_digit());
+                    if is_year || first == "UNKNOWN_DATE" {
+                        continue;
+                    }
+                }
+                if std::fs::remove_dir(&d).is_ok() {
+                    removed_empty_dirs += 1;
+                }
+            }
+        }
         serde_json::json!({
             "plan_id": pid, "moved": moved, "already_moved": already,
             "errors": errors, "pending_remaining": pending_remaining,
+            "removed_empty_dirs": removed_empty_dirs,
         })
     }
 
+    #[allow(dead_code)]
     pub fn unfinished(&self) -> Option<serde_json::Value> {
         let pid = self.journal.unfinished_plan_id()?;
         let (total, moved) = self.journal.plan_stats(&pid);

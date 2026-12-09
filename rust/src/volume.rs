@@ -129,7 +129,13 @@ pub fn query_device_serial(drive_root: &str) -> Option<String> {
     let ps = format!(
         "$p = Get-Partition -DriveLetter '{dl}' -ErrorAction SilentlyContinue; if ($p) {{ (Get-Disk -Number $p.DiskNumber -ErrorAction SilentlyContinue).SerialNumber }}"
     );
-    let out = std::process::Command::new("powershell")
+    let mut cmd = std::process::Command::new("powershell");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd
         .args(["-NoProfile", "-Command", &ps])
         .output()
         .ok()?;
@@ -137,13 +143,18 @@ pub fn query_device_serial(drive_root: &str) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-pub fn inspect_path_volume(path: &Path) -> VolumeInfo {
+pub fn inspect_path_volume(path: &Path, include_device_serial: bool) -> VolumeInfo {
     let resolved = crate::scanner::strip_verbatim(
         &path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
     );
     let anchor = root_string(&resolved);
     let (guid, vol_serial, label, fs) = win32_volume_info(&anchor);
-    let dev_serial = query_device_serial(&anchor);
+    // Fast path (disk listing / UI startup) must NOT spawn PowerShell.
+    let dev_serial = if include_device_serial {
+        query_device_serial(&anchor)
+    } else {
+        None
+    };
     let (cap, free) = disk_space(&anchor);
     let seed = guid
         .clone()
@@ -166,10 +177,24 @@ pub fn inspect_path_volume(path: &Path) -> VolumeInfo {
 
 pub fn list_connected_volumes() -> Vec<VolumeInfo> {
     let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        // Bitmask enumeration avoids exists() probes on every letter
+        // (disconnected network drives can stall those for ~100ms+ each).
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        for i in 0..26u32 {
+            if mask & (1u32 << i) != 0 {
+                let root = format!("{}:\\", (b'A' + i as u8) as char);
+                out.push(inspect_path_volume(Path::new(&root), false));
+            }
+        }
+        return out;
+    }
+    #[allow(unreachable_code)]
     for ch in 'A'..='Z' {
         let root = format!("{ch}:\\");
         if Path::new(&root).exists() {
-            out.push(inspect_path_volume(Path::new(&root)));
+            out.push(inspect_path_volume(Path::new(&root), false));
         }
     }
     out

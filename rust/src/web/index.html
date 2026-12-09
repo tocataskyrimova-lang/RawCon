@@ -59,6 +59,11 @@
         <thead><tr><th></th><th>Папка</th><th>Своих RAW</th><th>Всего RAW</th><th>Объём МБ</th></tr></thead>
         <tbody id="treeBody"></tbody>
       </table>
+      <div style="margin-top:6px">
+        <button id="btnSelectAll" class="secondary">Выбрать все</button>
+        <button id="btnSelectNone" class="secondary">Снять все</button>
+        <span id="selCounter" class="muted">Выбрано: —</span>
+      </div>
       <div style="margin-top:10px">
         <label>Профиль:</label>
         <select id="profileSelect"><option>UNIVERSAL</option><option>QUALITY</option></select>
@@ -82,7 +87,10 @@
       <div><label><input type="radio" name="orgMode" value="leave" checked> Оставить как есть</label></div>
       <div style="margin-top:6px"><label><input type="radio" name="orgMode" value="organize"> Навести порядок (Год/Месяц/Съёмка/Оригиналы + Img)</label></div>
       <div style="margin-top:10px"><label>Порог съёмки (мин):</label><input id="gapInput" type="number" value="90" min="5" max="720"></div>
+      <div style="margin-top:6px"><label>Целевая папка (по умолчанию — корень источника):</label><input id="orgTargetInput" size="40" placeholder=""></div>
       <div class="banner" id="pendingBanner"></div>
+      <div style="margin-top:10px"><button id="btnPreview" class="secondary">Показать план (предпросмотр)</button></div>
+      <table id="planTable"><thead><tr><th>Год/Месяц/Съёмка</th><th>RAW</th><th>Img</th></tr></thead><tbody id="planBody"></tbody></table>
       <div style="margin-top:10px">
         <button id="btnOrganize">Выполнить Стадию 2</button>
         <button class="secondary" id="btnResumeOrganize">Продолжить незавершённый перенос</button>
@@ -98,6 +106,7 @@
         <label>Целевая папка:</label><input id="targetInput" size="46" placeholder="E:\RawCon">
       </div>
       <div style="margin-top:8px"><label><input type="checkbox" id="chkDeploy" checked> Скопировать rawcon.exe рядом с базой</label></div>
+      <div style="margin-top:6px"><label><input type="checkbox" id="chkConvertMissing"> Доконвертировать неконвертированные RAW перед сборкой</label></div>
       <div style="margin-top:10px"><button id="btnAssemble">Собрать / обновить базу</button></div>
       <pre id="asmOut"></pre>
     </div>
@@ -199,14 +208,6 @@ async function pollJob() {
       $("scanOut").classList.remove("hidden");
       $("scanOut").textContent = `Конвертация: готово ${r.converted}, пропущено ${r.skipped_done}, ошибок ${r.errors}, low-res превью ${r.low_res_previews || 0}, внешний декодер: ${r.external_decoder_used}`;
     }
-    if (!running && j.result && j.kind === "organize") {
-      $("orgOut").textContent = JSON.stringify(j.result, null, 2);
-      refreshPending();
-    }
-    if (!running && j.result && j.kind === "assemble") {
-      $("asmOut").textContent = JSON.stringify(j.result, null, 2);
-      if (j.result.target_root) { state.dbRoot = j.result.target_root; $("dbRootInput").value = state.dbRoot; }
-    }
   } else if (j.kind === "organize" || j.kind === "assemble") {
     if (!running && j.result) {
       if (j.kind === "organize") { $("orgOut").textContent = JSON.stringify(j.result, null, 2); refreshPending(); }
@@ -252,7 +253,32 @@ function renderScan(r) {
     if (r.raw_tree.own_raw_count > 0 || !(r.raw_tree.children || []).length) addNode(null, r.raw_tree);
     else (r.raw_tree.children || []).forEach(ch => addNode(null, ch));
   }
+  updateSelCounter();
 }
+function updateSelCounter() {
+  const checked = [...document.querySelectorAll("#treeBody input[type=checkbox]:checked")].map(c => c.dataset.rel);
+  const rf = (state.scan && state.scan.raw_files) || [];
+  const sel = rf.filter(f => checked.some(c => c === "." || f.rel_path === c || f.rel_path.startsWith(c.replace(/\/?$/, "") + "/")));
+  const gb = sel.reduce((a, f) => a + (f.size || 0), 0) / 1073741824;
+  $("selCounter").textContent = `Выбрано: ${sel.length} файлов · ${gb.toFixed(2)} ГБ`;
+}
+$("treeBody").addEventListener("change", (e) => {
+  const cb = e.target;
+  if (cb.type !== "checkbox") return;
+  const prefix = cb.dataset.rel.replace(/\/?$/, "") + "/";
+  document.querySelectorAll("#treeBody input[type=checkbox]").forEach(o => {
+    if (o !== cb && o.dataset.rel.startsWith(prefix)) o.checked = cb.checked;
+  });
+  updateSelCounter();
+});
+$("btnSelectAll").addEventListener("click", () => {
+  document.querySelectorAll("#treeBody input[type=checkbox]").forEach(o => o.checked = true);
+  updateSelCounter();
+});
+$("btnSelectNone").addEventListener("click", () => {
+  document.querySelectorAll("#treeBody input[type=checkbox]").forEach(o => o.checked = false);
+  updateSelCounter();
+});
 $("btnConvert").addEventListener("click", async () => {
   const checked = [...document.querySelectorAll("#treeBody input[type=checkbox]:checked")].map(c => c.dataset.rel);
   if (!checked.length) { alert("Отметьте папки с RAW в дереве."); return; }
@@ -277,10 +303,12 @@ async function refreshPending() {
     banner.style.display = "none";
   }
 }
+function orgTarget() { const v = $("orgTargetInput").value.trim(); return v || undefined; }
 $("btnOrganize").addEventListener("click", async () => {
   const mode = document.querySelector('input[name="orgMode"]:checked').value;
   await postJson("/api/organize", {
     source: state.source || $("sourceInput").value.trim(),
+    target: orgTarget(),
     gap_minutes: parseInt($("gapInput").value || "90", 10),
     mode: mode,
   });
@@ -288,9 +316,32 @@ $("btnOrganize").addEventListener("click", async () => {
 $("btnResumeOrganize").addEventListener("click", async () => {
   await postJson("/api/organize", {
     source: state.source || $("sourceInput").value.trim(),
+    target: orgTarget(),
     gap_minutes: parseInt($("gapInput").value || "90", 10),
     mode: "resume",
   });
+});
+$("btnPreview").addEventListener("click", async () => {
+  const src = state.source || $("sourceInput").value.trim();
+  if (!src) { alert("Сначала сканирование на Стадии 1."); return; }
+  const r = await postJson("/api/organize/preview", {
+    source: src, target: orgTarget(),
+    gap_minutes: parseInt($("gapInput").value || "90", 10),
+  });
+  if (r.error) { alert(r.error); return; }
+  const tb = $("planBody");
+  tb.innerHTML = "";
+  (r.shoots || []).forEach(s => {
+    const needle = s.rel_dir.split("/").pop();
+    const items = (r.items || []).filter(i => i.dst.includes(needle));
+    const tr = document.createElement("tr");
+    [s.rel_dir, items.filter(i => i.kind === "raw").length,
+     items.filter(i => i.kind === "img" || i.kind === "jpg").length].forEach(v => {
+      const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  });
+  if (!(r.shoots || []).length) tb.innerHTML = "<tr><td colspan='3'>План пуст</td></tr>";
 });
 
 // --- stage 3 ---
@@ -300,7 +351,7 @@ $("btnAssemble").addEventListener("click", async () => {
     target: $("targetInput").value.trim(),
     profile: $("profileSelect").value,
     deploy: $("chkDeploy").checked,
-    convert_missing: false,
+    convert_missing: $("chkConvertMissing").checked,
     gap_minutes: parseInt($("gapInput").value || "90", 10),
   });
 });

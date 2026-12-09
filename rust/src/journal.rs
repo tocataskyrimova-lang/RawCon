@@ -22,9 +22,11 @@ fn now_iso() -> String {
 
 pub struct WorkJournal {
     conn: Connection,
+    path: PathBuf,
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct MoveRow {
     pub plan_id: String,
     pub seq: i64,
@@ -40,6 +42,7 @@ impl WorkJournal {
             std::fs::create_dir_all(parent).ok();
         }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS conversions (
                 relative_path TEXT NOT NULL,
@@ -64,7 +67,12 @@ impl WorkJournal {
             );
             CREATE INDEX IF NOT EXISTS idx_move_status ON move_plan(status);",
         )?;
-        Ok(Self { conn })
+        Ok(Self { conn, path: path.to_path_buf() })
+    }
+
+    /// Open a second connection to the same journal file (worker threads).
+    pub fn reopen(&self) -> rusqlite::Result<WorkJournal> {
+        Self::open(&self.path)
     }
 
     pub fn is_conversion_done(
@@ -107,6 +115,7 @@ impl WorkJournal {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn conversion_profile_for_output(&self, output_rel_path: &str) -> Option<String> {
         self.conn
             .query_row(

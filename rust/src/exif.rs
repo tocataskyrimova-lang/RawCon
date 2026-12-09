@@ -32,7 +32,7 @@ enum Val {
     Shorts(Vec<u32>),
     Longs(Vec<i64>),
     Rationals(Vec<(i64, i64)>),
-    Bytes(Vec<u8>),
+    Bytes(()),
 }
 
 struct Tiff<'a> {
@@ -75,6 +75,21 @@ impl<'a> Tiff<'a> {
             if tag == 0x8769 {
                 if let Some(v) = self.u32(e + 8) {
                     sub_ifds.push(v as usize);
+                }
+                continue;
+            }
+            if tag == 0x014A {
+                // SubIFDs: LONG array of IFD offsets (inline when count == 1).
+                if cnt == 1 {
+                    if let Some(v) = self.u32(e + 8) {
+                        sub_ifds.push(v as usize);
+                    }
+                } else if let Some(base) = self.u32(e + 8) {
+                    for k in 0..cnt as usize {
+                        if let Some(v) = self.u32(base as usize + k * 4) {
+                            sub_ifds.push(v as usize);
+                        }
+                    }
                 }
                 continue;
             }
@@ -139,7 +154,7 @@ impl<'a> Tiff<'a> {
                         })
                         .collect(),
                 ),
-                _ => Val::Bytes(raw.to_vec()),
+                _ => Val::Bytes(()),
             };
             out.push((tag, val));
         }
@@ -147,55 +162,38 @@ impl<'a> Tiff<'a> {
     }
 
     fn parse_all_ifds(&self) -> Vec<(u16, Val)> {
+        // Queue-based walk: IFD chain + ExifIFD (0x8769) + SubIFDs (0x014A).
         let mut out: Vec<(u16, Val)> = Vec::new();
-        let mut offset = match self.u32(4) {
-            Some(v) => v as usize,
-            None => return out,
-        };
-        let mut seen: Vec<usize> = Vec::new();
-        for _ in 0..6 {
-            if offset == 0 || seen.contains(&offset) {
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        if let Some(first) = self.u32(4) {
+            if first != 0 {
+                queue.push_back(first as usize);
+            }
+        }
+        while let Some(offset) = queue.pop_front() {
+            if offset == 0 || !seen.insert(offset) {
+                continue;
+            }
+            if seen.len() > 32 {
                 break;
             }
-            seen.push(offset);
             let subs = self.ifd_tags(offset, &mut out);
             for s in subs {
                 if !seen.contains(&s) {
-                    self.ifd_tags(s, &mut out);
+                    queue.push_back(s);
                 }
             }
-            offset = match self.u16(offset + 2 + 12 * (self.u16(offset).unwrap_or(0) as usize)) {
-                Some(v) => v as usize,
-                None => break,
-            };
-            // next-IFD offset is u32 at entries end; handled below via direct read
-            break;
-        }
-        // Walk subsequent IFDs properly (u32 next offset after entries).
-        let mut offset = self.u32(4).unwrap_or(0) as usize;
-        let mut guard = 0;
-        while offset != 0 && guard < 6 {
-            guard += 1;
             let count = self.u16(offset).unwrap_or(0) as usize;
             let next_pos = offset + 2 + count * 12;
-            offset = self.u32(next_pos).unwrap_or(0) as usize;
-            if offset == 0 {
-                break;
-            }
-            if seen.contains(&offset) {
-                break;
-            }
-            seen.push(offset);
-            let subs = self.ifd_tags(offset, &mut out);
-            for s in subs {
-                if !seen.contains(&s) {
-                    self.ifd_tags(s, &mut out);
+            if let Some(next) = self.u32(next_pos) {
+                if next != 0 && !seen.contains(&(next as usize)) {
+                    queue.push_back(next as usize);
                 }
             }
         }
         out
     }
-
     fn parse_ifds_with_next(&self) -> Vec<(u16, Val)> {
         // The generic walker above double-visits IFD0; deduplicate by tag
         // keeping the first occurrence, which matches EXIF priority.
@@ -373,9 +371,16 @@ pub fn extract_metadata(path: &Path) -> Meta {
     meta
 }
 
-/// Extract an embedded JPEG preview (TIFF JPEGInterchangeFormat) if present.
+/// Extract the LARGEST embedded JPEG preview from a RAW file.
+///
+/// Candidates are collected from every IFD, SubIFD (0x014A) and ExifIFD:
+/// `JPEGInterchangeFormat` (0x0201) + length (0x0202), and — for Canon CR2
+/// full-size previews — `StripOffsets` (0x0111) + `StripByteCounts` (0x0117)
+/// when `Compression == 6` (JPEG). The candidate with the greatest total
+/// byte length that starts with SOI (FF D8) wins, so a full-size preview
+/// beats the 160x120 IFD1 thumbnail.
 pub fn extract_embedded_jpeg(path: &Path) -> Option<Vec<u8>> {
-    let head = read_head(path, 1 << 20).ok()?;
+    let head = read_head(path, 8 << 20).ok()?;
     if head.len() < 8 {
         return None;
     }
@@ -385,40 +390,98 @@ pub fn extract_embedded_jpeg(path: &Path) -> Option<Vec<u8>> {
         _ => return None,
     };
     let t = Tiff { data: &head, le };
-    // Scan all IFDs for 0x0201/0x0202 pair.
-    let mut offset = t.u32(4)? as usize;
-    let mut guard = 0;
-    while offset != 0 && guard < 8 {
-        guard += 1;
-        let count = t.u16(offset)? as usize;
-        let mut jpeg_off: Option<usize> = None;
-        let mut jpeg_len: Option<usize> = None;
-        for i in 0..count {
-            let e = offset + 2 + i * 12;
-            match t.u16(e) {
-                Some(0x0201) => jpeg_off = t.u32(e + 8).map(|v| v as usize),
-                Some(0x0202) => jpeg_len = t.u32(e + 8).map(|v| v as usize),
-                _ => {}
+
+    // Collect candidate range groups per IFD.
+    let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    if let Some(first) = t.u32(4) {
+        if first != 0 {
+            queue.push_back(first as usize);
+        }
+    }
+    while let Some(offset) = queue.pop_front() {
+        if offset == 0 || !seen.insert(offset) {
+            continue;
+        }
+        if seen.len() > 32 {
+            break;
+        }
+        let mut tags: Vec<(u16, Val)> = Vec::new();
+        let subs = t.ifd_tags(offset, &mut tags);
+        for s in subs {
+            if !seen.contains(&s) {
+                queue.push_back(s);
             }
         }
-        if let (Some(off), Some(len)) = (jpeg_off, jpeg_len) {
-            if len > 0 && len < 64 * 1024 * 1024 {
-                let mut f = std::fs::File::open(path).ok()?;
-                f.seek(SeekFrom::Start(off as u64)).ok()?;
-                let mut buf = vec![0u8; len];
-                if f.read_exact(&mut buf).is_ok()
-                    && buf.len() >= 4
-                    && buf[0] == 0xFF
-                    && buf[1] == 0xD8
-                {
-                    return Some(buf);
+        let count = t.u16(offset).unwrap_or(0) as usize;
+        let next_pos = offset + 2 + count * 12;
+        if let Some(next) = t.u32(next_pos) {
+            if next != 0 && !seen.contains(&(next as usize)) {
+                queue.push_back(next as usize);
+            }
+        }
+
+        let get_longs = |tag: u16| -> Vec<usize> {
+            tags.iter()
+                .filter(|(tg, _)| *tg == tag)
+                .find_map(|(_, v)| match v {
+                    Val::Longs(xs) => Some(xs.iter().map(|x| *x as usize).collect::<Vec<_>>()),
+                    Val::Shorts(xs) => Some(xs.iter().map(|x| *x as usize).collect::<Vec<_>>()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        let get_first = |tag: u16| -> Option<usize> { get_longs(tag).into_iter().next() };
+        let compression = get_first(0x0103);
+
+        if let (Some(off), Some(len)) = (get_first(0x0201), get_first(0x0202)) {
+            if len > 0 {
+                groups.push(vec![(off, len)]);
+            }
+        }
+        if compression == Some(6) {
+            let offs = get_longs(0x0111);
+            let lens = get_longs(0x0117);
+            if !offs.is_empty() && offs.len() == lens.len() {
+                let strips: Vec<(usize, usize)> = offs.into_iter().zip(lens).filter(|(_, l)| *l > 0).collect();
+                if !strips.is_empty() {
+                    groups.push(strips);
                 }
             }
         }
-        let next_pos = offset + 2 + count * 12;
-        offset = t.u32(next_pos)? as usize;
     }
-    None
+
+    // Read every candidate group and keep the largest valid JPEG.
+    let mut best: Option<Vec<u8>> = None;
+    for group in groups {
+        let total: usize = group.iter().map(|(_, l)| *l).sum();
+        if total == 0 || total > 64 * 1024 * 1024 {
+            continue;
+        }
+        if best.as_ref().map(|b| b.len()).unwrap_or(0) >= total {
+            continue;
+        }
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut buf: Vec<u8> = Vec::with_capacity(total);
+        let mut ok = true;
+        for (off, len) in &group {
+            if f.seek(SeekFrom::Start(*off as u64)).is_err() {
+                ok = false;
+                break;
+            }
+            let start = buf.len();
+            buf.resize(start + *len, 0);
+            if f.read_exact(&mut buf[start..]).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if ok && buf.len() >= 4 && buf[0] == 0xFF && buf[1] == 0xD8 {
+            best = Some(buf);
+        }
+    }
+    best
 }
 
 // --- EXIF writing (Task 4) --------------------------------------------------------
@@ -560,7 +623,7 @@ pub fn build_exif_tiff(meta: &Meta) -> Vec<u8> {
     out.extend_from_slice(b"II");
     out.extend_from_slice(&42u16.to_le_bytes());
     out.extend_from_slice(&8u32.to_le_bytes());
-    let mut write_ifd = |entries: &[Entry], out: &mut Vec<u8>| {
+    let write_ifd = |entries: &[Entry], out: &mut Vec<u8>| {
         out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
         for e in entries {
             out.extend_from_slice(&e.tag.to_le_bytes());
@@ -683,5 +746,65 @@ mod tests {
         assert!((parsed.f_number.unwrap_or(0.0) - 2.8).abs() < 0.01);
         assert_eq!(parsed.lens.as_deref(), Some("RF 24-105"));
         assert_eq!(parsed.orientation, 1);
+    }
+
+    #[test]
+    fn embedded_jpeg_picks_largest_cr2_strip_over_thumbnail() {
+        // Layout: IFD0 { SubIFDs -> SubIFD, 0x0201/0x0202 thumbnail },
+        // SubIFD { Compression=6, StripOffsets/StripByteCounts (full JPEG),
+        //          Make="Sony" }, then thumb bytes, then big JPEG, then "Sony\0".
+        let thumb: Vec<u8> = std::iter::once(0xFF)
+            .chain(std::iter::once(0xD8))
+            .chain(std::iter::repeat(0x11).take(18))
+            .collect(); // 20 bytes
+        let mut big: Vec<u8> = vec![0xFF, 0xD8];
+        big.extend(std::iter::repeat(0x22).take(298)); // 300 bytes total
+        let subifd_off = 8 + 2 + 3 * 12 + 4; // 50
+        let thumb_off = subifd_off + 2 + 4 * 12 + 4; // 104
+        let big_off = thumb_off + thumb.len();
+        let make_off = big_off + big.len();
+
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"II");
+        b.extend_from_slice(&42u16.to_le_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 (3 entries)
+        b.extend_from_slice(&3u16.to_le_bytes());
+        let entry = |tag: u16, typ: u16, count: u32, val: u32, buf: &mut Vec<u8>| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        entry(0x014A, 4, 1, subifd_off as u32, &mut b);
+        entry(0x0201, 4, 1, thumb_off as u32, &mut b);
+        entry(0x0202, 4, 1, thumb.len() as u32, &mut b);
+        b.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(b.len(), subifd_off);
+        // SubIFD (4 entries)
+        b.extend_from_slice(&4u16.to_le_bytes());
+        entry(0x0103, 3, 1, 6, &mut b); // Compression=6 (inline SHORT in low bytes)
+        entry(0x0111, 4, 1, big_off as u32, &mut b); // StripOffsets
+        entry(0x0117, 4, 1, big.len() as u32, &mut b); // StripByteCounts
+        entry(0x010F, 2, 5, make_off as u32, &mut b); // Make -> external "Sony\0"
+        b.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(b.len(), thumb_off);
+        b.extend_from_slice(&thumb);
+        b.extend_from_slice(&big);
+        b.extend_from_slice(b"Sony\0");
+        assert_eq!(b.len(), make_off + 5);
+
+        // Parser walks SubIFD and finds Make there.
+        let meta = parse_tiff(&b).expect("parse");
+        assert_eq!(meta.make.as_deref(), Some("Sony"));
+
+        // Extraction picks the large strip JPEG, not the thumbnail.
+        let dir = std::env::temp_dir().join(format!("rawcon-exif-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("DSC0001.CR2");
+        std::fs::write(&path, &b).unwrap();
+        let got = extract_embedded_jpeg(&path).expect("embedded jpeg");
+        assert_eq!(got, big);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
