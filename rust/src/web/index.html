@@ -622,14 +622,10 @@ $("btnPreview").addEventListener("click", async () => {
   const tb = $("planBody");
   tb.innerHTML = "";
   (r.shoots || []).forEach(s => {
-    // NOTE(relay): items are matched to shoots by destination substring —
-    // fragile if one shoot id ever appears inside another path. Prefer a
-    // rel_dir field from the API (see docs/AUDIT.md backlog P1-3).
-    const needle = s.rel_dir.split("/").pop();
-    const its = items.filter(i => i.dst.includes(needle));
+    // В1-10: counts are computed by the backend while building the plan;
+    // the UI never re-derives them by substring-matching paths.
     const tr = document.createElement("tr");
-    [s.rel_dir, s.started_at || "—", its.filter(i => i.kind === "raw").length,
-     its.filter(i => i.kind === "img" || i.kind === "jpg").length].forEach(v => {
+    [s.rel_dir, s.started_at || "—", s.raw_count ?? 0, s.img_count ?? 0].forEach(v => {
       const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
     });
     tb.appendChild(tr);

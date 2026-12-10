@@ -420,6 +420,7 @@ fn run(cmd: Cmd) -> i32 {
                 "shoots": plan.shoots.iter().map(|s| serde_json::json!({
                     "session_id": s.session_id, "rel_dir": s.rel_dir,
                     "started_at": s.started_at, "ended_at": s.ended_at,
+                    "raw_count": s.raw_count, "img_count": s.img_count,
                 })).collect::<Vec<_>>(),
             });
             print_json(&serde_json::json!({"plan": plan_json}));

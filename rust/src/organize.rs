@@ -22,6 +22,11 @@ pub struct ShootPlan {
     pub rel_dir: String,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
+    /// Plan items landing in this shoot (В1-10): counted by the backend
+    /// while the plan is built, so the UI never re-derives them by
+    /// substring-matching destination paths.
+    pub raw_count: usize,
+    pub img_count: usize,
 }
 
 pub struct OrganizePlan {
@@ -290,7 +295,11 @@ impl Organizer {
                 rel_dir: rel_dir.clone(),
                 started_at: cl.first().and_then(|&ui| units[ui].time.clone()),
                 ended_at: cl.last().and_then(|&ui| units[ui].time.clone()),
+                raw_count: 0,
+                img_count: 0,
             });
+            let mut shoot_raw = 0usize;
+            let mut shoot_img = 0usize;
             let base = self.target_root.join(&rel_dir);
             for &ui in cl {
                 let unit = &units[ui];
@@ -299,12 +308,14 @@ impl Organizer {
                     let dst = unique_dst(base.join("Оригиналы").join(&raw.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
                     if raw.path.canonicalize().ok() != dst.canonicalize().ok() {
                         items.push(OrganizeItem { src: raw.path.clone(), dst, kind: "raw".into() });
+                        shoot_raw += 1;
                     }
                     if let Some(conv) = converted_for(&raw.path) {
                         if used_conv.insert(conv.clone()) {
                             let dst_img = unique_dst(base.join("Img").join(conv.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
                             if conv.canonicalize().ok() != dst_img.canonicalize().ok() {
                                 items.push(OrganizeItem { src: conv, dst: dst_img, kind: "img".into() });
+                                shoot_img += 1;
                             }
                         }
                     }
@@ -314,6 +325,7 @@ impl Organizer {
                     let dst = unique_dst(base.join("Img").join(jpg.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
                     if jpg.path.canonicalize().ok() != dst.canonicalize().ok() {
                         items.push(OrganizeItem { src: jpg.path.clone(), dst, kind: "jpg".into() });
+                        shoot_img += 1;
                     }
                     if let Some(conv) = converted_for(&jpg.path) {
                         if conv.canonicalize().ok() != jpg.path.canonicalize().ok()
@@ -322,10 +334,15 @@ impl Organizer {
                             let dst_img = unique_dst(base.join("Img").join(conv.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
                             if conv.canonicalize().ok() != dst_img.canonicalize().ok() {
                                 items.push(OrganizeItem { src: conv, dst: dst_img, kind: "img".into() });
+                                shoot_img += 1;
                             }
                         }
                     }
                 }
+            }
+            if let Some(last) = shoots.last_mut() {
+                last.raw_count = shoot_raw;
+                last.img_count = shoot_img;
             }
         }
 
@@ -465,5 +482,60 @@ impl Organizer {
             "removed_empty_dirs": removed_empty_dirs,
             "stopped": control.as_ref().map(|c| c.is_stopped()).unwrap_or(false),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn write_jpg(path: &Path, capture: &str) {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let img = image::RgbImage::from_fn(480, 320, |x, y| {
+            let h = (x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263))) ^ 0x9E3779B9;
+            image::Rgb([((h >> 16) & 0xFF) as u8, ((h >> 8) & 0xFF) as u8, (h & 0xFF) as u8])
+        });
+        let mut cur = Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 90);
+        enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+        let meta = crate::exif::Meta {
+            make: Some("Canon".into()),
+            model: Some("EOS R5".into()),
+            capture_time: Some(capture.to_string()),
+            ..Default::default()
+        };
+        std::fs::write(path, crate::exif::inject_into_jpeg(cur.into_inner(), &meta)).unwrap();
+    }
+
+    /// В1-10: per-shoot counts come from the backend plan builder and must
+    /// add up to the plan items — no path-substring matching involved.
+    #[test]
+    fn plan_shoot_counts_match_items() {
+        let base = std::env::temp_dir().join(format!("rawcon-org-counts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        write_jpg(&src.join("a").join("DSC0001.jpg"), "2026-01-15 10:00:00");
+        write_jpg(&src.join("a").join("DSC0002.jpg"), "2026-01-15 10:10:00");
+        write_jpg(&src.join("b").join("DSC0003.jpg"), "2026-02-20 12:00:00");
+
+        let org = Organizer::new(&src, None, 90).expect("organizer");
+        let plan = org.build_plan_persist(None, false).expect("plan");
+        assert_eq!(plan.shoots.len(), 2, "two days -> two shoots: {:?}", plan.shoots);
+        let raw_sum: usize = plan.shoots.iter().map(|s| s.raw_count).sum();
+        let img_sum: usize = plan.shoots.iter().map(|s| s.img_count).sum();
+        assert_eq!(raw_sum, plan.items.iter().filter(|i| i.kind == "raw").count());
+        assert_eq!(
+            img_sum,
+            plan.items.iter().filter(|i| i.kind == "img" || i.kind == "jpg").count()
+        );
+        // Jan shoot owns the two Jan frames, Feb shoot the single Feb frame.
+        let jan = plan.shoots.iter().find(|s| s.rel_dir.contains("2026-01-15")).expect("jan shoot");
+        let feb = plan.shoots.iter().find(|s| s.rel_dir.contains("2026-02-20")).expect("feb shoot");
+        assert_eq!(jan.img_count, 2, "{jan:?}");
+        assert_eq!(feb.img_count, 1, "{feb:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

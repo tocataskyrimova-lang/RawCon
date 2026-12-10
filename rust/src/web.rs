@@ -819,6 +819,7 @@ fn handle_organize_preview(stream: &mut TcpStream, _state: &Arc<AppState>, body:
         "shoots": plan.shoots.iter().map(|s| serde_json::json!({
             "session_id": s.session_id, "rel_dir": s.rel_dir,
             "started_at": s.started_at, "ended_at": s.ended_at,
+            "raw_count": s.raw_count, "img_count": s.img_count,
         })).collect::<Vec<_>>(),
         "items": plan.items.iter().map(|i| serde_json::json!({
             "src": i.src.to_string_lossy(), "dst": i.dst.to_string_lossy(), "kind": i.kind,
