@@ -59,6 +59,7 @@
   .thumbs img { width: 100%; aspect-ratio: 3/2; object-fit: cover; border-radius: 6px; cursor: zoom-in; background: #000; display: block; }
   .thumbs figcaption { font-size: 11px; color: var(--text); word-break: break-all; }
   .thumbs figcaption .exif { color: #f5d9a0; }
+  .thumbs.fit img { object-fit: contain; }
   /* Archive hover overlay: filename + EXIF over the image (В3-C). */
   .thumbs figure > figcaption { position: absolute; left: 0; right: 0; bottom: 37px; background: rgba(8,9,11,.85); padding: 5px 8px; opacity: 0; transition: opacity .15s; pointer-events: none; border-radius: 6px 6px 0 0; }
   .thumbs figure:hover > figcaption { opacity: 1; }
@@ -238,6 +239,7 @@
       <div id="sessList"></div>
       <div>
         <div id="sessTitle" class="muted">Выберите съёмку</div>
+        <div style="margin:6px 0"><button class="secondary" id="btnCropToggle">Режим: Кроп</button></div>
         <div class="thumbs" id="thumbs"></div>
       </div>
     </div>
@@ -254,6 +256,8 @@
       <button id="modalOpenOrig">Показать оригинал в Проводнике</button>
       <button class="secondary" id="modalClose">Закрыть</button>
     </div>
+    <div id="filmstrip"></div>
+    <div class="muted">← → — кадры · Esc — закрыть · клик по фото — вписать / 100%</div>
   </div>
 </div>
 
@@ -930,12 +934,37 @@ function openPhoto(i) {
   if (!currentPhotos.length) return;
   modalIndex = ((i % currentPhotos.length) + currentPhotos.length) % currentPhotos.length;
   const p = currentPhotos[modalIndex];
-  $("modalImg").src = "/api/image?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id);
+  const imgEl = $("modalImg");
+  imgEl.classList.remove("full");
+  imgEl.src = "/api/image?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id);
   $("modalTitle").textContent =
     `${p.filename || p.photo_id} · Кадр ${modalIndex + 1} из ${currentPhotos.length}`;
   $("modalExif").textContent = exifLine(p);
+  // В3-C: filmstrip of the open session (rebuilt when the photo set changes).
+  const strip = $("filmstrip");
+  const key = currentPhotos[0].photo_id + ":" + currentPhotos.length;
+  if (strip.dataset.key !== key) {
+    strip.dataset.key = key;
+    strip.innerHTML = "";
+    currentPhotos.forEach((cp, ci) => {
+      const t = document.createElement("img");
+      t.src = "/api/thumb?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(cp.photo_id);
+      t.alt = cp.filename || "";
+      t.addEventListener("click", () => openPhoto(ci));
+      strip.appendChild(t);
+    });
+  }
+  strip.querySelectorAll("img").forEach((el, ci) => el.classList.toggle("active", ci === modalIndex));
+  const act = strip.children[modalIndex];
+  if (act) act.scrollIntoView({ block: "nearest", inline: "center" });
   $("modal").style.display = "flex";
 }
+$("modalImg").addEventListener("click", () => $("modalImg").classList.toggle("full"));
+$("btnCropToggle").addEventListener("click", () => {
+  const box = $("thumbs");
+  const fit = box.classList.toggle("fit");
+  $("btnCropToggle").textContent = fit ? "Режим: Целиком" : "Режим: Кроп";
+});
 function closeModal() { $("modal").style.display = "none"; }
 $("modalPrev").addEventListener("click", () => openPhoto(modalIndex - 1));
 $("modalNext").addEventListener("click", () => openPhoto(modalIndex + 1));
