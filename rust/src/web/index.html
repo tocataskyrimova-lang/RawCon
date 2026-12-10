@@ -37,7 +37,7 @@
   .badge.partial { background: #5a4310; color: #ffe9a8; }
   .thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
   .thumbs figure { margin: 0; }
-  .thumbs img { width: 100%; border-radius: 6px; cursor: zoom-in; background: #000; }
+  .thumbs img { width: 100%; aspect-ratio: 3/2; object-fit: cover; border-radius: 6px; cursor: zoom-in; background: #000; }
   .thumbs figcaption { font-size: 11px; color: #c9d4e2; word-break: break-all; margin-top: 4px; }
   .thumbs figcaption .exif { color: #9fb0c3; }
   #modal { position: fixed; inset: 0; background: rgba(0,0,0,.88); display: none; align-items: center; justify-content: center; z-index: 10; }
@@ -694,7 +694,7 @@ async function doSearch() {
     if (s.cover_photo_id) {
       const img = document.createElement("img");
       img.className = "cover";
-      img.src = "/api/thumb?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(s.cover_photo_id);
+      lazyThumb(img, "/api/thumb?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(s.cover_photo_id));
       d.appendChild(img);
     }
     const body = document.createElement("div");
@@ -736,6 +736,24 @@ $("btnResetFilters").addEventListener("click", () => {
   doSearch();
 });
 $("dbRootInput").addEventListener("change", doSearch);
+// В2-4: thumbnails load only near the viewport (IntersectionObserver +
+// native lazy/async as belt and braces), so opening a 500-frame session
+// fetches just the visible grid instead of every /api/thumb at once.
+const thumbIO = ("IntersectionObserver" in window) ? new IntersectionObserver(entries => {
+  entries.forEach(en => {
+    if (en.isIntersecting) {
+      const im = en.target;
+      im.src = im.dataset.src;
+      thumbIO.unobserve(im);
+    }
+  });
+}, { rootMargin: "300px" }) : null;
+function lazyThumb(img, url) {
+  img.loading = "lazy";
+  img.decoding = "async";
+  if (thumbIO) { img.dataset.src = url; thumbIO.observe(img); }
+  else { img.src = url; }
+}
 function renderSession(s) {
   $("sessTitle").textContent = `${s.session_id} · ${s.relative_dir}`;
   currentPhotos = (s.photos || []).filter(p => p.derivative_path);
@@ -744,7 +762,7 @@ function renderSession(s) {
   currentPhotos.forEach((p, i) => {
     const fig = document.createElement("figure");
     const img = document.createElement("img");
-    img.src = "/api/thumb?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id);
+    lazyThumb(img, "/api/thumb?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id));
     img.addEventListener("click", () => openPhoto(i));
     const cap = document.createElement("figcaption");
     const nameDiv = document.createElement("div");
