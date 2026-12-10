@@ -555,6 +555,8 @@ pub fn assemble(
             control: control.clone(),
             on_tree_ready: None,
             timings: None,
+            scan_threads: None,
+            inventory_threads: None,
         },
     )
     .map_err(|e| e.to_string())?;

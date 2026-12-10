@@ -121,6 +121,31 @@ fn disk_space(_root: &str) -> (i64, i64) {
     (0, 0)
 }
 
+/// Drive-type codes (Win32 DRIVE_*): unknown=0, no_root=1, removable=2,
+/// fixed=3, remote=4, cdrom=5, ramdisk=6.
+pub const DRIVE_REMOVABLE: u32 = 2;
+pub const DRIVE_FIXED: u32 = 3;
+
+/// Media type of the volume hosting `path` via GetDriveTypeW (В1-4/В1-5:
+/// removable media gets a small thread budget so parallel walks don't
+/// queue up on a single USB device; fixed media may parallelise freely).
+/// Falls back to DRIVE_FIXED off-Windows / on error.
+pub fn drive_type_for_path(path: &Path) -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        let root = root_string(path);
+        let w = wide(&root);
+        let t = unsafe { GetDriveTypeW(w.as_ptr()) };
+        if t == 0 || t == 1 {
+            return DRIVE_FIXED;
+        }
+        return t;
+    }
+    #[allow(unreachable_code)]
+    DRIVE_FIXED
+}
+
 pub fn query_device_serial(drive_root: &str) -> Option<String> {
     let dl = drive_root.chars().next()?.to_ascii_uppercase();
     if !dl.is_ascii_alphabetic() {

@@ -180,6 +180,10 @@ pub struct ScanTimings {
     pub dirs: std::cell::Cell<usize>,
     pub candidates: std::cell::Cell<usize>,
     pub accepted: std::cell::Cell<usize>,
+    /// Threading actually used (В1-4/В1-5 bench evidence).
+    pub drive_type: std::cell::Cell<u32>,
+    pub inventory_threads: std::cell::Cell<usize>,
+    pub exif_threads: std::cell::Cell<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -194,6 +198,30 @@ pub struct ScanOptions<'a> {
     pub on_tree_ready: Option<&'a dyn Fn(&DirNode)>,
     /// Optional per-phase timing collector (benchmark runs).
     pub timings: Option<&'a ScanTimings>,
+    /// Phase-2 EXIF pool size override (В1-5 `--scan-threads`); None = auto by media type.
+    pub scan_threads: Option<usize>,
+    /// Phase-1 inventory parallelism override (В1-4); None = auto by media type.
+    pub inventory_threads: Option<usize>,
+}
+
+/// В1-4 auto budget: removable media (flash/USB sticks) serialises on one
+/// device queue — cap inventory parallelism at 2; fixed media up to 8.
+fn auto_inventory_threads(drive_type: u32, parallelism: usize) -> usize {
+    if drive_type == crate::volume::DRIVE_REMOVABLE {
+        2
+    } else {
+        parallelism.min(8).max(1)
+    }
+}
+
+/// В1-5 auto budget for the Phase-2 EXIF pool (was hard-capped at 4).
+/// Removable: 2 (same queue argument); fixed: up to 8.
+fn auto_exif_threads(drive_type: u32, parallelism: usize) -> usize {
+    if drive_type == crate::volume::DRIVE_REMOVABLE {
+        2
+    } else {
+        parallelism.min(8).max(1)
+    }
 }
 
 pub fn scan_light(root: &Path, gap_minutes: i64) -> std::io::Result<ScanResult> {
@@ -215,6 +243,53 @@ struct RawEntry {
     mtime_ns: i128,
     ext: String,
     is_raw: bool,
+}
+
+enum InventoryOutcome {
+    Candidate(RawEntry),
+    Excluded,
+    Skipped,
+    Stopped,
+}
+
+/// Classify one inventoried file (shared by the parallel segment walks and
+/// the root-files segment). Mirrors the old single-walk Phase-1 logic.
+fn inventory_candidate(
+    path: PathBuf,
+    md: &std::fs::Metadata,
+    root: &Path,
+    control: &Option<crate::job::JobControl>,
+) -> InventoryOutcome {
+    let ext = path
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    let is_raw = RAW_EXTS.contains(&ext.as_str());
+    let is_raster = RASTER_EXTS.contains(&ext.as_str());
+    if !is_raw && !is_raster {
+        return InventoryOutcome::Skipped;
+    }
+    let size = md.len();
+    if is_raster && size < MIN_RASTER_BYTES {
+        return InventoryOutcome::Excluded;
+    }
+    if let Some(c) = control {
+        if c.is_stopped() {
+            return InventoryOutcome::Stopped;
+        }
+        c.wait_if_paused();
+        if c.is_stopped() {
+            return InventoryOutcome::Stopped;
+        }
+        c.set_current(&path.to_string_lossy());
+        c.bump_done(); // candidates found so far (total stays 0 => indeterminate UI)
+    }
+    let rel_path = path
+        .strip_prefix(root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.file_name().unwrap().to_string_lossy().to_string());
+    let mtime_ns = md.modified().map(mtime_ns_from).unwrap_or(0);
+    InventoryOutcome::Candidate(RawEntry { path, rel_path, size, mtime_ns, ext, is_raw })
 }
 
 /// Build the RAW directory tree from a dir -> (count, bytes) map.
@@ -286,7 +361,7 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
 
     let root = strip_verbatim(&root.canonicalize()?);
     let excluded: HashSet<&str> = EXCLUDED_DIRS.iter().copied().collect();
-    let ScanOptions { include_organized_img, control, on_tree_ready, timings } = opts;
+    let ScanOptions { include_organized_img, control, on_tree_ready, timings, scan_threads, inventory_threads } = opts;
     let mut result = ScanResult {
         source_root: root.clone(),
         files: Vec::new(),
@@ -303,84 +378,174 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
         c.total.store(0, Ordering::Relaxed);
         c.done.store(0, Ordering::Relaxed);
     }
-    let mut candidates: Vec<RawEntry> = Vec::new();
-    let mut dirs_seen = 0usize;
+    // В1-4: parallel Phase 1 over top-level subtrees. The root is split
+    // into segments (each top-level dir + one root-files segment); workers
+    // pull segments dynamically. Composition is identical to the old
+    // single walk (same filters, same candidate classification); only the
+    // discovery order differs, and Phase 2 sorts by rel_path afterwards.
+    // Removable media caps parallelism at 2 (owner amendment).
     let t_inventory = Instant::now();
-    let walker = WalkDir::new(&root).follow_links(false);
-    'walk: for entry in walker.into_iter().filter_entry(|e| {
-        if e.depth() == 0 {
-            return true;
-        }
-        if e.file_type().is_dir() {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            if SKIP_DIR_NAMES.contains(&name.as_str()) {
-                if name == "img" && include_organized_img && is_organized_img_dir(e.path()) {
-                    return true;
+    let drive_type = crate::volume::drive_type_for_path(&root);
+    let parallelism = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let inv_cap = inventory_threads
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| auto_inventory_threads(drive_type, parallelism));
+
+    let mut segments: Vec<PathBuf> = Vec::new();
+    let mut root_files: Vec<PathBuf> = Vec::new();
+    if root.is_file() {
+        root_files.push(root.clone());
+    } else if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let ft = match e.file_type() {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            if ft.is_dir() {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if SKIP_DIR_NAMES.contains(&name.as_str()) {
+                    if !(name == "img" && include_organized_img && is_organized_img_dir(&e.path())) {
+                        continue;
+                    }
                 }
-                return false;
-            }
-            if excluded.contains(name.as_str()) {
-                return false;
-            }
-            if is_reparse_point(e.path()) {
-                return false;
+                if excluded.contains(name.as_str()) {
+                    continue;
+                }
+                if is_reparse_point(&e.path()) {
+                    continue;
+                }
+                segments.push(e.path());
+            } else if ft.is_file() {
+                root_files.push(e.path());
             }
         }
-        true
-    }) {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => {
-                result.access_errors += 1;
-                continue;
-            }
-        };
-        if !entry.file_type().is_file() {
-            if entry.file_type().is_dir() {
-                dirs_seen += 1;
-            }
-            continue;
-        }
-        let md = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => {
-                result.access_errors += 1;
-                continue;
-            }
-        };
-        let path = entry.path().to_path_buf();
-        let ext = path
-            .extension()
-            .map(|s| format!(".{}", s.to_string_lossy().to_lowercase()))
-            .unwrap_or_default();
-        let is_raw = RAW_EXTS.contains(&ext.as_str());
-        let is_raster = RASTER_EXTS.contains(&ext.as_str());
-        if !is_raw && !is_raster {
-            continue;
-        }
-        let size = md.len();
-        if is_raster && size < MIN_RASTER_BYTES {
-            result.excluded += 1;
-            continue;
-        }
-        if let Some(c) = &control {
-            if c.is_stopped() {
-                break 'walk;
-            }
-            c.wait_if_paused();
-            if c.is_stopped() {
-                break 'walk;
-            }
-            c.set_current(&path.to_string_lossy());
-            c.bump_done(); // candidates found so far (total stays 0 => indeterminate UI)
-        }
-        let rel_path = path
-            .strip_prefix(&root)
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| path.file_name().unwrap().to_string_lossy().to_string());
-        let mtime_ns = md.modified().map(mtime_ns_from).unwrap_or(0);
-        candidates.push(RawEntry { path, rel_path, size, mtime_ns, ext, is_raw });
     }
+    let n_segments = segments.len() + if root_files.is_empty() { 0 } else { 1 };
+    let inv_workers = inv_cap.min(n_segments.max(1)).max(1);
+    if let Some(t) = timings {
+        t.drive_type.set(drive_type);
+        t.inventory_threads.set(inv_workers);
+    }
+
+    let candidates_arc: Arc<Mutex<Vec<RawEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let dirs_counter = Arc::new(AtomicUsize::new(1)); // root itself, as in the old count
+    let excluded_counter = Arc::new(AtomicUsize::new(0));
+    let errors_counter = Arc::new(AtomicUsize::new(0));
+    let next_seg = Arc::new(AtomicUsize::new(0));
+
+    std::thread::scope(|scope| {
+        for _ in 0..inv_workers {
+            let control = control.clone();
+            let candidates_arc = candidates_arc.clone();
+            let dirs_counter = dirs_counter.clone();
+            let excluded_counter = excluded_counter.clone();
+            let errors_counter = errors_counter.clone();
+            let next_seg = next_seg.clone();
+            let segments_ref = &segments;
+            let root_files_ref = &root_files;
+            let root_ref = &root;
+            let excluded_ref = &excluded;
+            let n_segments_c = n_segments;
+            scope.spawn(move || loop {
+                let seg_idx = next_seg.fetch_add(1, Ordering::Relaxed);
+                if seg_idx >= n_segments_c {
+                    break;
+                }
+                if let Some(c) = &control {
+                    if c.is_stopped() {
+                        break;
+                    }
+                }
+                let mut local: Vec<RawEntry> = Vec::new();
+                let handle = |path: PathBuf, md: &std::fs::Metadata, local: &mut Vec<RawEntry>| -> bool {
+                    match inventory_candidate(path, md, root_ref, &control) {
+                        InventoryOutcome::Candidate(r) => {
+                            local.push(r);
+                            true
+                        }
+                        InventoryOutcome::Excluded => {
+                            excluded_counter.fetch_add(1, Ordering::Relaxed);
+                            true
+                        }
+                        InventoryOutcome::Stopped => false,
+                        InventoryOutcome::Skipped => true,
+                    }
+                };
+                if seg_idx < segments_ref.len() {
+                    // Segment root itself counts as one dir (its subdirs are
+                    // counted at depth >= 1 below).
+                    dirs_counter.fetch_add(1, Ordering::Relaxed);
+                    let seg_root = &segments_ref[seg_idx];
+                    let walker = WalkDir::new(seg_root).follow_links(false);
+                    'seg: for entry in walker.into_iter().filter_entry(|e| {
+                        if e.depth() == 0 {
+                            return true;
+                        }
+                        if e.file_type().is_dir() {
+                            let name = e.file_name().to_string_lossy().to_lowercase();
+                            if SKIP_DIR_NAMES.contains(&name.as_str()) {
+                                if name == "img" && include_organized_img && is_organized_img_dir(e.path()) {
+                                    return true;
+                                }
+                                return false;
+                            }
+                            if excluded_ref.contains(name.as_str()) {
+                                return false;
+                            }
+                            if is_reparse_point(e.path()) {
+                                return false;
+                            }
+                        }
+                        true
+                    }) {
+                        let entry = match entry {
+                            Ok(e) => e,
+                            Err(_) => {
+                                errors_counter.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        };
+                        if !entry.file_type().is_file() {
+                            if entry.file_type().is_dir() && entry.depth() > 0 {
+                                dirs_counter.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        let md = match entry.metadata() {
+                            Ok(m) => m,
+                            Err(_) => {
+                                errors_counter.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        };
+                        if !handle(entry.path().to_path_buf(), &md, &mut local) {
+                            break 'seg;
+                        }
+                    }
+                } else {
+                    for path in root_files_ref.iter() {
+                        let md = match std::fs::metadata(path) {
+                            Ok(m) => m,
+                            Err(_) => {
+                                errors_counter.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        };
+                        if !handle(path.clone(), &md, &mut local) {
+                            break;
+                        }
+                    }
+                }
+                if !local.is_empty() {
+                    candidates_arc.lock().unwrap().extend(local);
+                }
+            });
+        }
+    });
+    let candidates: Vec<RawEntry> = std::mem::take(&mut *candidates_arc.lock().unwrap());
+    let dirs_seen = dirs_counter.load(Ordering::Relaxed);
+    result.excluded = excluded_counter.load(Ordering::Relaxed);
+    result.access_errors = errors_counter.load(Ordering::Relaxed);
     if let Some(t) = timings {
         t.inventory_ms.set(t_inventory.elapsed().as_millis());
         t.dirs.set(dirs_seen);
@@ -412,7 +577,7 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
         t.tree_ms.set(t_tree.elapsed().as_millis());
     }
 
-    // ---- Phase 2: parallel EXIF reads (64 KiB heads, pool capped at 4) ----
+    // ---- Phase 2: parallel EXIF reads (64 KiB heads, adaptive pool В1-5) ----
     let t_exif = Instant::now();
     if let Some(c) = &control {
         c.set_phase("exif");
@@ -422,11 +587,14 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
     let rejected = Arc::new(AtomicUsize::new(0));
     let next_idx = Arc::new(AtomicUsize::new(0));
     let collected: Arc<Mutex<Vec<LightFile>>> = Arc::new(Mutex::new(Vec::new()));
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(4)
-        .max(1);
+    // В1-5: adaptive pool (was hard-capped at 4). Auto by media type —
+    // removable capped at 2, fixed up to 8; --scan-threads overrides.
+    let workers = scan_threads
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| auto_exif_threads(drive_type, parallelism));
+    if let Some(t) = timings {
+        t.exif_threads.set(workers);
+    }
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let control = control.clone();
@@ -631,6 +799,8 @@ mod tests {
                 control: Some(control.clone()),
                 on_tree_ready: Some(&on_tree),
                 timings: None,
+                scan_threads: None,
+                inventory_threads: None,
             },
         )
         .expect("two-phase scan");
@@ -699,6 +869,61 @@ mod tests {
             }
         }
         assert_eq!(node.own_raw_count, 1);
+    }
+
+    /// В1-4/В1-5: removable media caps both pools at 2; fixed media scales
+    /// with parallelism up to 8 (was hard-capped at 4 for Phase 2).
+    #[test]
+    fn thread_budgets_by_media_type() {
+        use crate::volume::DRIVE_REMOVABLE;
+        assert_eq!(auto_inventory_threads(DRIVE_REMOVABLE, 16), 2);
+        assert_eq!(auto_exif_threads(DRIVE_REMOVABLE, 16), 2);
+        assert_eq!(auto_inventory_threads(crate::volume::DRIVE_FIXED, 16), 8);
+        assert_eq!(auto_exif_threads(crate::volume::DRIVE_FIXED, 16), 8);
+        assert_eq!(auto_exif_threads(crate::volume::DRIVE_FIXED, 2), 2);
+        assert_eq!(auto_exif_threads(crate::volume::DRIVE_FIXED, 1), 1);
+    }
+
+    /// В1-4: parallel inventory must produce exactly the same candidate
+    /// composition (and tree) as the single-threaded walk.
+    #[test]
+    fn parallel_inventory_matches_single_threaded() {
+        let dir = std::env::temp_dir().join(format!("rawcon-par-inv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in 0..12 {
+            let sub = dir.join(format!("top{d:02}")).join("leaf");
+            std::fs::create_dir_all(&sub).unwrap();
+            for i in 0..3 {
+                std::fs::write(sub.join(format!("DSC{d}{i}.ARW")), b"II*\x00\x08\x00\x00\x00").unwrap();
+            }
+        }
+        std::fs::write(dir.join("ROOT1.ARW"), b"II*\x00\x08\x00\x00\x00").unwrap();
+
+        let run = |inv: usize| {
+            let r = scan_light_with(
+                &dir,
+                90,
+                ScanOptions {
+                    include_organized_img: false,
+                    control: None,
+                    on_tree_ready: None,
+                    timings: None,
+                    scan_threads: None,
+                    inventory_threads: Some(inv),
+                },
+            )
+            .expect("scan");
+            let mut rels: Vec<String> = r.files.iter().map(|f| f.rel_path.clone()).collect();
+            rels.sort();
+            (rels, r.raw_tree.as_ref().unwrap().recursive_raw_count)
+        };
+        let (one, tree1) = run(1);
+        let (many, tree8) = run(8);
+        assert_eq!(one.len(), 37, "{one:?}");
+        assert_eq!(one, many, "parallel composition must match single-threaded");
+        assert_eq!(tree1, 37);
+        assert_eq!(tree8, 37);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// В1-6 regression: a junction (reparse point) inside the scanned tree

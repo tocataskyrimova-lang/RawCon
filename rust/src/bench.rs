@@ -24,7 +24,7 @@ fn ms(ns: u64) -> f64 {
 }
 
 /// Timed two-phase scan of a directory.
-pub fn bench_scan(source: &Path, gap_minutes: i64) -> serde_json::Value {
+pub fn bench_scan(source: &Path, gap_minutes: i64, scan_threads: Option<usize>) -> serde_json::Value {
     let root = crate::scanner::strip_verbatim(
         &source.canonicalize().unwrap_or_else(|_| source.to_path_buf()),
     );
@@ -38,6 +38,8 @@ pub fn bench_scan(source: &Path, gap_minutes: i64) -> serde_json::Value {
             control: None,
             on_tree_ready: None,
             timings: Some(&timings),
+            scan_threads,
+            inventory_threads: None,
         },
     );
     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -62,6 +64,9 @@ pub fn bench_scan(source: &Path, gap_minutes: i64) -> serde_json::Value {
         "rejected_jpgs": scan.rejected_jpgs,
         "exif_files_per_sec": if exif_ms > 0.0 { accepted as f64 / (exif_ms / 1000.0) } else { 0.0 },
         "cameras": scan.cameras.len(),
+        "drive_type": timings.drive_type.get(),
+        "inventory_threads": timings.inventory_threads.get(),
+        "exif_threads": timings.exif_threads.get(),
     })
 }
 
@@ -272,7 +277,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let gen = bench_gen(&root, 6, 2);
         assert!(gen.get("error").is_none(), "{gen}");
-        let v = bench_scan(&root, 90);
+        let v = bench_scan(&root, 90, None);
         assert!(v.get("error").is_none(), "{v}");
         assert!(v["candidates"].as_u64().unwrap() >= 6, "{v}");
         assert!(v["exif_ms"].as_f64().unwrap() >= 0.0, "{v}");

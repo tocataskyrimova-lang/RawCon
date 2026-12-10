@@ -647,6 +647,8 @@ fn handle_scan(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -> st
                 control: Some(control),
                 on_tree_ready: Some(&on_tree),
                 timings: None,
+                scan_threads: None,
+                inventory_threads: None,
             },
         )
         .map_err(|e| e.to_string())?;
@@ -684,6 +686,8 @@ fn handle_convert(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) ->
                 control: Some(control.clone()),
                 on_tree_ready: None,
                 timings: None,
+                scan_threads: None,
+                inventory_threads: None,
             },
         )
         .map_err(|e| e.to_string())?;

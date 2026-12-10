@@ -155,6 +155,8 @@ impl Organizer {
                 control: None,
                 on_tree_ready: None,
                 timings: None,
+                scan_threads: None,
+                inventory_threads: None,
             },
         )
         .map_err(|e| format!("cannot scan {}: {e}", self.source_root.display()))?;

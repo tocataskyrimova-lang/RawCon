@@ -52,6 +52,9 @@ enum Cmd {
         source: PathBuf,
         #[arg(long, default_value_t = 90)]
         gap_minutes: i64,
+        /// Phase-2 EXIF pool size (default: auto by media type, В1-5)
+        #[arg(long)]
+        scan_threads: Option<usize>,
     },
     /// Stage-1 selective conversion of RAW into Img/
     Convert {
@@ -131,6 +134,9 @@ enum BenchCmd {
         /// Output a JSON object (the default; accepted for scripting parity)
         #[arg(long)]
         json: bool,
+        /// Phase-2 EXIF pool size override (default: auto by media type)
+        #[arg(long)]
+        scan_threads: Option<usize>,
     },
     /// Timed conversion of every RAW under a directory (per-stage breakdown)
     Convert {
@@ -306,6 +312,7 @@ fn run(cmd: Cmd) -> i32 {
                         "volume_serial": v.volume_serial,
                         "capacity_bytes": v.capacity_bytes,
                         "free_bytes": v.free_bytes,
+                        "drive_type": volume::drive_type_for_path(PathBuf::from(&v.mount_point).as_path()),
                         "status": v.status,
                     })
                 })
@@ -313,9 +320,13 @@ fn run(cmd: Cmd) -> i32 {
             print_json(&serde_json::json!({"volumes": vols}));
             0
         }
-        Cmd::Scan { source, gap_minutes } => {
+        Cmd::Scan { source, gap_minutes, scan_threads } => {
             let root = source.canonicalize().unwrap_or(source.clone());
-            match scanner::scan_light(&root, gap_minutes) {
+            match scanner::scan_light_with(
+                &root,
+                gap_minutes,
+                scanner::ScanOptions { scan_threads, ..Default::default() },
+            ) {
                 Ok(r) => {
                     print_json(&serde_json::json!({
                         "source": r.source_root.to_string_lossy(),
@@ -445,8 +456,8 @@ fn run(cmd: Cmd) -> i32 {
         }
         Cmd::Bench { cmd } => {
             let v = match cmd {
-                BenchCmd::Scan { source, gap_minutes, json: _ } => {
-                    bench::bench_scan(&source, gap_minutes)
+                BenchCmd::Scan { source, gap_minutes, json: _, scan_threads } => {
+                    bench::bench_scan(&source, gap_minutes, scan_threads)
                 }
                 BenchCmd::Convert {
                     source,
