@@ -53,6 +53,9 @@ pub struct AppState {
     /// In-memory thumbnail fallback when `<db_root>/.photon/thumbs/` is not
     /// writable (read-only media); bounded crudely (cleared at 256 entries).
     pub thumb_mem: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    /// В2-3: cached read-only DB connection per db_root (reopened when the
+    /// root changes) instead of open-per-request.
+    pub db_cache: Mutex<Option<(PathBuf, Arc<Mutex<Connection>>)>>,
 }
 
 impl AppState {
@@ -66,6 +69,7 @@ impl AppState {
             db_root: Mutex::new(db_root),
             partial_tree: Mutex::new(None),
             thumb_mem: Mutex::new(std::collections::HashMap::new()),
+            db_cache: Mutex::new(None),
         }
     }
 
@@ -216,6 +220,11 @@ pub fn serve_listener(listener: TcpListener, state: Arc<AppState>, shutdown: Arc
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                // Accepted sockets inherit the listener's non-blocking mode
+                // on Windows; connection threads need blocking reads (with
+                // read timeouts) — otherwise keep-alive's second read()
+                // returns WouldBlock instantly and looks like EOF.
+                let _ = stream.set_nonblocking(false);
                 let st = state.clone();
                 let sd = shutdown.clone();
                 std::thread::spawn(move || {
@@ -264,7 +273,15 @@ struct Request {
     path: String,
     query: HashMap<String, String>,
     body: Vec<u8>,
+    keep_alive: bool,
 }
+
+// Per-connection-thread keep-alive flag consulted by `respond_full`
+// (handlers don't thread a context through every response call).
+thread_local! {
+    static KEEP_ALIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -309,8 +326,8 @@ fn parse_query(qs: &str) -> HashMap<String, String> {
     m
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Request> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(15))).ok();
+fn read_request(stream: &mut TcpStream, idle_timeout: std::time::Duration) -> Option<Request> {
+    stream.set_read_timeout(Some(idle_timeout)).ok();
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -332,18 +349,30 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let mut parts = first.split_whitespace();
     let method = parts.next()?.to_string();
     let target = parts.next()?.to_string();
+    let version = parts.next().unwrap_or("").to_string();
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), parse_query(q)),
         None => (target.clone(), HashMap::new()),
     };
     let mut content_len: usize = 0;
+    let mut connection_hdr = String::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("connection") {
+                connection_hdr = v.trim().to_lowercase();
             }
         }
     }
+    // В2-3: HTTP/1.1 defaults to keep-alive; explicit header wins.
+    let keep_alive = if connection_hdr.contains("close") {
+        false
+    } else if connection_hdr.contains("keep-alive") {
+        true
+    } else {
+        version == "HTTP/1.1"
+    };
     let mut body: Vec<u8> = buf[header_end + 4..].to_vec();
     while body.len() < content_len {
         match stream.read(&mut chunk) {
@@ -353,7 +382,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         }
     }
     body.truncate(content_len);
-    Some(Request { method, path, query, body })
+    Some(Request { method, path, query, body, keep_alive })
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -374,8 +403,9 @@ fn respond_full(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], ext
         _ => "OK",
     };
     let extra = if extra_headers.is_empty() { String::new() } else { format!("{extra_headers}\r\n") };
+    let conn_hdr = if KEEP_ALIVE.try_with(|c| c.get()).unwrap_or(false) { "keep-alive" } else { "close" };
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n{extra}\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -464,6 +494,22 @@ fn open_readonly_db(root: &Path) -> Option<Connection> {
     Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
 }
 
+/// В2-3: cached read-only connection (keyed by db_root). Callers lock the
+/// returned mutex for the duration of their queries; each query still
+/// starts a fresh read transaction, so WAL updates from assemble become
+/// visible between requests.
+fn open_cached_db(state: &Arc<AppState>, root: &Path) -> Option<Arc<Mutex<Connection>>> {
+    let mut g = state.db_cache.lock().unwrap();
+    if let Some((cached_root, conn)) = g.as_ref() {
+        if cached_root == root {
+            return Some(conn.clone());
+        }
+    }
+    let conn = Arc::new(Mutex::new(open_readonly_db(root)?));
+    *g = Some((root.to_path_buf(), conn.clone()));
+    Some(conn)
+}
+
 fn count_sessions(conn: &Connection) -> i64 {
     conn.query_row(
         "SELECT COUNT(*) FROM sessions WHERE status='ACTIVE'",
@@ -503,12 +549,43 @@ fn json_str<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
 
 // --- routing -------------------------------------------------------------------
 
+/// В2-3 (backlog P1-4): before closing a socket, briefly drain any unread
+/// client bytes and shut down gracefully — closing with unread request
+/// data is what produced intermittent RST/ConnectionReset under polling.
+fn drain_on_close(stream: &mut TcpStream) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+    let mut buf = [0u8; 4096];
+    let mut drained = 0usize;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                drained += n;
+                if drained > 65_536 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
 fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<AtomicBool>) -> std::io::Result<()> {
-    let Some(req) = read_request(&mut stream) else {
-        return Ok(());
-    };
-    let path = req.path.as_str();
-    match (req.method.as_str(), path) {
+    // В2-3: keep-alive loop — one connection thread serves sequential
+    // requests on the same socket until the client closes, the request
+    // says Connection: close, or the server shuts down.
+    let mut first = true;
+    loop {
+        let idle = if first { std::time::Duration::from_secs(15) } else { std::time::Duration::from_secs(5) };
+        first = false;
+        let Some(req) = read_request(&mut stream, idle) else {
+            break;
+        };
+        KEEP_ALIVE.with(|c| c.set(req.keep_alive));
+        let keep_alive = req.keep_alive;
+        let path = req.path.as_str();
+        let result = match (req.method.as_str(), path) {
         ("GET", "/") => {
             let html = index_html();
             respond(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes())
@@ -521,8 +598,9 @@ fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<At
         ("GET", "/api/state") => {
             let root = resolve_db_root(state, &req.query);
             let (has_db, sessions_count, photos_count, derivatives_count, derivatives_bytes, volumes_online, volumes_total) =
-                match open_readonly_db(&root) {
-                    Some(conn) => {
+                match open_cached_db(state, &root) {
+                    Some(conn_arc) => {
+                        let conn = conn_arc.lock().unwrap();
                         let q1 = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
                         let mounts: Vec<String> = {
                             let mut st = match conn.prepare("SELECT mount_point FROM volumes") {
@@ -613,7 +691,14 @@ fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<At
         ("GET", "/api/thumb") => handle_thumb(&mut stream, state, &req.query),
         ("POST", "/api/open-original") => handle_open_original(&mut stream, state, &req.body),
         _ => respond_json(&mut stream, 404, &err_json("not found")),
+        };
+        let _ = result;
+        if !keep_alive || shutdown.load(Ordering::Relaxed) {
+            break;
+        }
     }
+    drain_on_close(&mut stream);
+    Ok(())
 }
 
 fn scan_json(result: &crate::scanner::ScanResult) -> serde_json::Value {
@@ -891,12 +976,14 @@ fn resolve_db_root(state: &Arc<AppState>, query: &HashMap<String, String>) -> Pa
 
 fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<String, String>) -> std::io::Result<()> {
     let root = resolve_db_root(state, query);
-    let Some(conn) = open_readonly_db(&root) else {
+    let Some(conn_arc) = open_cached_db(state, &root) else {
         return respond_json(stream, 200, &serde_json::json!({
             "sessions": [], "cameras": [], "years": [], "db_root": root.to_string_lossy(),
             "error": "database not found",
         }));
     };
+    let conn_guard = conn_arc.lock().unwrap();
+    let conn = &*conn_guard;
     let cameras: Vec<String> = {
         let mut st = match conn.prepare(
             "SELECT DISTINCT camera_model FROM photos WHERE camera_model IS NOT NULL AND camera_model<>'' ORDER BY 1",
@@ -1033,9 +1120,11 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
 /// GET /api/session/{id}/photos?offset=&limit= (limit clamped 1..=500).
 fn handle_session_photos(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<String, String>, path: &str) -> std::io::Result<()> {
     let root = resolve_db_root(state, query);
-    let Some(conn) = open_readonly_db(&root) else {
+    let Some(conn_arc) = open_cached_db(state, &root) else {
         return respond_json(stream, 404, &err_json("database not found"));
     };
+    let conn_guard = conn_arc.lock().unwrap();
+    let conn = &*conn_guard;
     let session_id = percent_decode(
         path.strip_prefix("/api/session/")
             .and_then(|s| s.strip_suffix("/photos"))
@@ -1130,17 +1219,19 @@ fn handle_thumb(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<S
     let Some(photo_id) = query.get("photo_id") else {
         return respond_json(stream, 400, &err_json("photo_id is required"));
     };
-    let Some(conn) = open_readonly_db(&root) else {
+    let Some(conn_arc) = open_cached_db(state, &root) else {
         return respond_json(stream, 404, &err_json("database not found"));
     };
-    let row: Option<(i64, String, i64)> = conn
-        .query_row(
+    let row: Option<(i64, String, i64)> = {
+        let conn = conn_arc.lock().unwrap();
+        conn.query_row(
             "SELECT derivative_id, relative_path, file_size FROM derivatives WHERE photo_id=?1 ORDER BY derivative_id LIMIT 1",
             params![photo_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
-        .unwrap_or(None);
+        .unwrap_or(None)
+    };
     let Some((derivative_id, rel, file_size)) = row else {
         return respond_json(stream, 404, &err_json("no derivative for photo"));
     };
@@ -1211,17 +1302,19 @@ fn handle_image(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<S
     let Some(photo_id) = query.get("photo_id") else {
         return respond_json(stream, 400, &err_json("photo_id is required"));
     };
-    let Some(conn) = open_readonly_db(&root) else {
+    let Some(conn_arc) = open_cached_db(state, &root) else {
         return respond_json(stream, 404, &err_json("database not found"));
     };
-    let rel: Option<String> = conn
-        .query_row(
+    let rel: Option<String> = {
+        let conn = conn_arc.lock().unwrap();
+        conn.query_row(
             "SELECT relative_path FROM derivatives WHERE photo_id=?1 ORDER BY derivative_id LIMIT 1",
             params![photo_id],
             |r| r.get(0),
         )
         .optional()
-        .unwrap_or(None);
+        .unwrap_or(None)
+    };
     let Some(rel) = rel else {
         return respond_json(stream, 404, &err_json("no derivative for photo"));
     };
@@ -1250,9 +1343,11 @@ fn handle_open_original(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u
     let root = json_str(&v, "db_root")
         .map(PathBuf::from)
         .unwrap_or_else(|| state.db_root.lock().unwrap().clone());
-    let Some(conn) = open_readonly_db(&root) else {
+    let Some(conn_arc) = open_cached_db(state, &root) else {
         return respond_json(stream, 404, &err_json("database not found"));
     };
+    let conn_guard = conn_arc.lock().unwrap();
+    let conn = &*conn_guard;
     let mut st = match conn.prepare(
         "SELECT v.mount_point, ol.relative_path, v.status FROM original_locations ol \
          JOIN volumes v ON v.volume_id=ol.volume_id WHERE ol.photo_id=?1",
@@ -1483,6 +1578,56 @@ mod tests {
         assert_eq!(code404, 404);
 
         shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// В2-3: keep-alive — many sequential requests on ONE socket (the
+    /// polling pattern that used to churn connections and occasionally RST).
+    #[test]
+    fn keep_alive_serves_many_requests_on_one_socket() {
+        use std::io::{BufRead, BufReader};
+        let dir = std::env::temp_dir().join(format!("rawcon-keepalive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (listener, port) = bind(0).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AppState::new(dir.clone()));
+        let sd = shutdown.clone();
+        let handle = std::thread::spawn(move || serve_listener(listener, state, sd));
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for i in 0..200 {
+            write!(stream, "GET /api/job/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).unwrap();
+            assert!(status_line.contains(" 200 "), "request {i}: {status_line}");
+            let mut content_len = 0usize;
+            let mut conn_hdr = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let lower = line.to_lowercase();
+                if lower.starts_with("content-length:") {
+                    content_len = lower["content-length:".len()..].trim().parse().unwrap();
+                } else if lower.starts_with("connection:") {
+                    conn_hdr = lower.trim().to_string();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            if i == 0 {
+                assert!(conn_hdr.contains("keep-alive"), "first response: {conn_hdr}");
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        drop(stream);
         let _ = handle.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
