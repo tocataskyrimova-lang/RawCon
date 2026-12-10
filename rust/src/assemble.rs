@@ -141,20 +141,108 @@ fn journal_profile_for(source_root: &Path, converted: &Path) -> Option<String> {
     })
 }
 
-/// Copy the running binary next to the assembled node (Rust: no runtime dir).
-pub fn deploy_portable(target_root: &Path) -> bool {
-    let Ok(exe_src) = std::env::current_exe() else { return false };
-    let Ok(exe_src) = exe_src.canonicalize() else { return false };
-    let target = target_root.canonicalize().unwrap_or_else(|_| target_root.to_path_buf());
-    let exe_dst = target.join(exe_src.file_name().unwrap_or_default());
-    if exe_dst == exe_src || exe_dst.exists() {
-        return false;
-    }
-    if std::fs::create_dir_all(&target).is_err() {
-        return false;
-    }
-    std::fs::copy(&exe_src, &exe_dst).is_ok()
+/// Sibling name used when the destination binary is locked (running):
+/// `rawcon.new.exe` next to `rawcon.exe`, swapped in at next startup.
+pub fn pending_exe_path(exe: &Path) -> PathBuf {
+    let stem = exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "rawcon".into());
+    let ext = exe.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let name = if ext.is_empty() { format!("{stem}.new") } else { format!("{stem}.new.{ext}") };
+    exe.with_file_name(name)
 }
+
+/// В1-9: deploy the binary, updating an outdated copy in the node instead
+/// of leaving it stale. Actions: "copied" (was missing), "updated" (was
+/// outdated — direct copy, or staged as `.new` when the destination is
+/// locked), "up_to_date", "failed".
+pub fn deploy_from(exe_src: &Path, target_root: &Path) -> &'static str {
+    let Ok(exe_src) = exe_src.canonicalize() else { return "failed" };
+    let target = target_root.canonicalize().unwrap_or_else(|_| target_root.to_path_buf());
+    if std::fs::create_dir_all(&target).is_err() {
+        return "failed";
+    }
+    let exe_dst = target.join(exe_src.file_name().unwrap_or_default());
+    if exe_dst == exe_src {
+        return "up_to_date"; // already running from the node itself
+    }
+    let src_meta = match std::fs::metadata(&exe_src) {
+        Ok(m) => m,
+        Err(_) => return "failed",
+    };
+    if exe_dst.exists() {
+        if let Ok(dst_meta) = std::fs::metadata(&exe_dst) {
+            // Size + mtime (1 s tolerance for FILETIME truncation when we
+            // stamp the copy) decide freshness.
+            let same_mtime = match (src_meta.modified(), dst_meta.modified()) {
+                (Ok(a), Ok(b)) => a.duration_since(b).map(|d| d.as_secs() <= 1).unwrap_or_else(|_| {
+                    b.duration_since(a).map(|d| d.as_secs() <= 1).unwrap_or(false)
+                }),
+                _ => false,
+            };
+            if dst_meta.len() == src_meta.len() && same_mtime {
+                return "up_to_date";
+            }
+        }
+        // Outdated: overwrite directly; a running destination is locked on
+        // Windows, so stage rawcon.new.exe for the next-start swap.
+        if copy_and_stamp(&exe_src, &exe_dst) {
+            return "updated";
+        }
+        let pending = pending_exe_path(&exe_dst);
+        if copy_and_stamp(&exe_src, &pending) {
+            return "updated";
+        }
+        return "failed";
+    }
+    if copy_and_stamp(&exe_src, &exe_dst) {
+        "copied"
+    } else {
+        "failed"
+    }
+}
+
+fn copy_and_stamp(src: &Path, dst: &Path) -> bool {
+    if std::fs::copy(src, dst).is_err() {
+        return false;
+    }
+    if let Ok(m) = std::fs::metadata(src) {
+        if let Ok(modified) = m.modified() {
+            set_mtime(dst, modified);
+        }
+    }
+    true
+}
+
+/// Set a file's mtime (best effort; used so deploy freshness compares
+/// equal on the next run). FILETIME granularity is 100 ns.
+#[cfg(windows)]
+fn set_mtime(path: &Path, when: std::time::SystemTime) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, SetFileTime, FILE_GENERIC_WRITE};
+    let Ok(dur) = when.duration_since(std::time::UNIX_EPOCH) else { return };
+    let units = (dur.as_secs() + 11_644_473_600) * 10_000_000 + (dur.subsec_nanos() / 100) as u64;
+    let ft = FILETIME { dwLowDateTime: units as u32, dwHighDateTime: (units >> 32) as u32 };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let h = CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            std::ptr::null_mut(),
+            3, // OPEN_EXISTING
+            0,
+            std::ptr::null_mut(),
+        );
+        if h.is_null() || h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return;
+        }
+        let _ = SetFileTime(h, std::ptr::null(), std::ptr::null(), &ft);
+        let _ = windows_sys::Win32::Foundation::CloseHandle(h);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_mtime(_path: &Path, _when: std::time::SystemTime) {}
 
 struct SessRow {
     session_id: String,
@@ -921,7 +1009,22 @@ pub fn assemble(
     )
     .ok();
 
-    let deployed = if deploy { deploy_portable(&target_root) } else { false };
+    let deploy_action: &str = if deploy {
+        match std::env::current_exe() {
+            Ok(exe_src) => deploy_from(&exe_src, &target_root),
+            Err(_) => "failed",
+        }
+    } else {
+        "skipped"
+    };
+    let deployed = matches!(deploy_action, "copied" | "updated" | "up_to_date");
+    let deploy_pending = {
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "rawcon.exe".into());
+        target_root.join(pending_exe_path(Path::new(&exe_name)).file_name().unwrap_or_default()).exists()
+    };
 
     Ok(serde_json::json!({
         "volume_id": volume_id,
@@ -942,6 +1045,8 @@ pub fn assemble(
         "sessions_extended": extended_sessions,
         "merge_proposals": merge_proposals,
         "deployed_portable": deployed,
+        "deploy_action": deploy_action,
+        "deploy_pending": deploy_pending,
         "stopped": stopped || control.as_ref().map(|c| c.is_stopped()).unwrap_or(false),
     }))
 }
@@ -1058,6 +1163,37 @@ mod tests {
         assert_eq!(stats2["derivatives_copied"], 0, "{stats2}");
         assert_eq!(stats2["derivatives_registered_existing"], 2, "{stats2}");
         assert_eq!(stats2["derivatives_total_in_db"], 2, "{stats2}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// В1-9: deploy lifecycle — copied, then up_to_date, then updated when
+    /// the source binary changes (same size, newer mtime).
+    #[test]
+    fn deploy_updates_outdated_binary() {
+        let base = std::env::temp_dir().join(format!("rawcon-deploy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let srcdir = base.join("bin");
+        let node = base.join("node");
+        std::fs::create_dir_all(&srcdir).unwrap();
+        let exe = srcdir.join("rawcon.exe");
+        std::fs::write(&exe, b"v1-binary-bytes").unwrap();
+        let dst = node.join("rawcon.exe");
+
+        assert_eq!(deploy_from(&exe, &node), "copied");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"v1-binary-bytes");
+        assert_eq!(deploy_from(&exe, &node), "up_to_date");
+
+        // Same length, different content + clearly newer mtime -> updated.
+        std::fs::write(&exe, b"v2-binary-bytes").unwrap();
+        set_mtime(&exe, std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
+        assert_eq!(deploy_from(&exe, &node), "updated");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"v2-binary-bytes");
+        assert_eq!(deploy_from(&exe, &node), "up_to_date");
+
+        assert_eq!(
+            pending_exe_path(&dst).file_name().unwrap().to_string_lossy(),
+            "rawcon.new.exe"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

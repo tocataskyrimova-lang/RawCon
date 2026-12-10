@@ -231,7 +231,35 @@ fn acquire_single_instance() -> bool {
     }
 }
 
+/// В1-9: swap in a staged `rawcon.new.exe` (written when the node binary
+/// was locked at deploy time). Best effort: any failure leaves the
+/// current binary untouched. The renamed-out old image cannot be deleted
+/// while running, so it is cleaned up here on the next start.
+fn apply_pending_update() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = scanner::strip_verbatim(&exe);
+    let pending = assemble::pending_exe_path(&exe);
+    if !pending.exists() {
+        return;
+    }
+    let stem = exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "rawcon".into());
+    let ext = exe.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let old = exe.with_file_name(if ext.is_empty() {
+        format!("{stem}.old")
+    } else {
+        format!("{stem}.old.{ext}")
+    });
+    let _ = std::fs::remove_file(&old); // stale image from a previous swap
+    if std::fs::rename(&exe, &old).is_err() {
+        return;
+    }
+    if std::fs::rename(&pending, &exe).is_err() {
+        let _ = std::fs::rename(&old, &exe); // restore
+    }
+}
+
 fn run_ui(port: u16) -> i32 {
+    apply_pending_update();
     if !acquire_single_instance() {
         // Second launch: open the already-running instance and exit.
         if let Ok(txt) = std::fs::read_to_string(lock_file_path()) {
