@@ -137,8 +137,9 @@
   <section id="page-stage1">
     <div class="card">
       <div>
-        <label>Диск:</label><select id="driveSelect"></select>
-        <label style="margin-left:12px">Или путь:</label><input id="sourceInput" size="42" placeholder="D:\2026">
+        <div class="muted">Диск:</div>
+        <div id="driveCards" class="drivecards"></div>
+        <label>Или путь:</label><input id="sourceInput" size="42" placeholder="D:\2026">
         <button class="browse" id="btnBrowseSource">Выбрать…</button>
         <button id="btnScan">Сканировать</button>
       </div>
@@ -175,8 +176,8 @@
   <!-- Stage 2 -->
   <section id="page-stage2" class="hidden">
     <div class="card">
-      <div><label><input type="radio" name="orgMode" value="leave" checked> Оставить как есть</label></div>
-      <div style="margin-top:6px"><label><input type="radio" name="orgMode" value="organize"> Навести порядок (Год/Месяц/Съёмка/Оригиналы + Img)</label></div>
+      <div class="modecard"><label><input type="radio" name="orgMode" value="leave" checked> Оставить как есть</label><div class="desc">Съёмки не трогаем: RAW и Img остаются на своих местах.</div></div>
+      <div class="modecard"><label><input type="radio" name="orgMode" value="organize"> Навести порядок</label><div class="desc">Год/Месяц/Съёмка: строго RAW → Оригиналы/, конвертированные и камерные JPG → Img/ (перенос только внутри одного тома, по сохранённому плану).</div></div>
       <div style="margin-top:10px"><label>Порог съёмки (мин):</label><input id="gapInput" type="number" value="90" min="5" max="720"></div>
       <div style="margin-top:6px"><label>Целевая папка (по умолчанию — корень источника):</label><input id="orgTargetInput" size="40" placeholder=""><button class="browse" id="btnBrowseOrgTarget">Выбрать…</button></div>
       <div class="banner" id="pendingBanner"></div>
@@ -194,6 +195,11 @@
   <!-- Stage 3 -->
   <section id="page-stage3" class="hidden">
     <div class="card">
+      <div class="nodescheme">
+        <div class="nodebox"><div class="t">rawcon.exe</div><div class="d">бинарь рядом с базой (--deploy обновляет копию)</div></div><span class="nodearrow">+</span>
+        <div class="nodebox"><div class="t">.photon/photon.db</div><div class="d">портативная SQLite-база узла</div></div><span class="nodearrow">+</span>
+        <div class="nodebox"><div class="t">PHOTO/</div><div class="d">только Img-производные; RAW остаются на томах</div></div>
+      </div>
       <div>
         <label>Целевая папка:</label><input id="targetInput" size="46" placeholder="E:\RawCon">
         <button class="browse" id="btnBrowseTarget">Выбрать…</button>
@@ -327,18 +333,42 @@ async function init() {
   setInterval(pollJob, 600);
 }
 async function loadDrives() {
+  // В3-B: clickable volume cards (letter, label, free-space bar).
   const d = await api("/api/drives");
-  const sel = $("driveSelect");
-  sel.innerHTML = "";
+  const box = $("driveCards");
+  if (!box) return;
+  box.innerHTML = "";
   (d.volumes || []).forEach(v => {
-    const o = document.createElement("option");
-    o.value = v.mount_point;
-    o.textContent = `${v.mount_point} ${v.label || ""} (свободно ${v.free_gb.toFixed(1)} / ${v.capacity_gb.toFixed(1)} GB)`;
-    sel.appendChild(o);
+    const card = document.createElement("div");
+    card.className = "drivecard" + (v.mount_point === $("sourceInput").value ? " active" : "");
+    const title = document.createElement("div");
+    title.innerHTML = `<span class="letter num">${esc(v.mount_point)}</span> <span>${esc(v.label || "")}</span>`;
+    const meta = document.createElement("div");
+    meta.className = "meta num";
+    meta.textContent = `свободно ${Number(v.free_gb || 0).toFixed(1)} / ${Number(v.capacity_gb || 0).toFixed(1)} GB`;
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    const fill = document.createElement("div");
+    fill.className = "fill";
+    const usedPct = v.capacity_gb > 0 ? Math.max(0, Math.min(100, Math.round((1 - v.free_gb / v.capacity_gb) * 100))) : 0;
+    fill.style.width = usedPct + "%";
+    bar.appendChild(fill);
+    card.appendChild(title); card.appendChild(meta); card.appendChild(bar);
+    card.addEventListener("click", () => {
+      $("sourceInput").value = v.mount_point;
+      box.querySelectorAll(".drivecard").forEach(c => c.classList.remove("active"));
+      card.classList.add("active");
+    });
+    box.appendChild(card);
   });
-  if (sel.options.length) $("sourceInput").value = sel.value;
+  if (!(d.volumes || []).length) {
+    box.innerHTML = "<span class='muted'>Тома не найдены</span>";
+  } else if (!$("sourceInput").value) {
+    $("sourceInput").value = d.volumes[0].mount_point;
+    const first = box.firstElementChild;
+    if (first) first.classList.add("active");
+  }
 }
-$("driveSelect").addEventListener("change", e => { $("sourceInput").value = e.target.value; });
 
 // --- job polling (all stages) ---
 const KIND_LABELS = { scan: "Сканирование", convert: "Конвертация", organize: "Наведение порядка", assemble: "Сборка базы" };
