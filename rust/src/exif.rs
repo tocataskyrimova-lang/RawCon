@@ -401,6 +401,15 @@ fn parse_tiff_trunc(data: &[u8]) -> (Option<Meta>, bool) {
     (Some(meta), t.truncated.get())
 }
 
+/// P2-5 metric: how often the 64 KiB fast path missed and the 1 MiB
+/// retry fired (process-cumulative; surfaced in job snapshots and
+/// `bench scan` so the fast-path sizing stays honest).
+static EXIF_1MB_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn exif_1mb_fallback_count() -> u64 {
+    EXIF_1MB_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Full metadata extraction with mtime capture-time fallback (as Python).
 pub fn extract_metadata(path: &Path) -> Meta {
     let mut meta = Meta::default();
@@ -412,6 +421,7 @@ pub fn extract_metadata(path: &Path) -> Meta {
             meta = m;
         }
         if truncated {
+            EXIF_1MB_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Ok(big) = read_head(path, 1 << 20) {
                 if let Some(m) = parse_metadata_bytes(&big) {
                     meta = m;
@@ -993,7 +1003,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("DSC0001.ARW");
         std::fs::write(&path, &b).unwrap();
+        let fallbacks_before = exif_1mb_fallback_count();
         let meta = extract_metadata(&path);
+        // P2-5: the 1 MiB retry must be counted.
+        assert!(exif_1mb_fallback_count() > fallbacks_before);
         assert_eq!(meta.make.as_deref(), Some("Canon"));
         assert_eq!(meta.iso, Some(400));
         assert_eq!(meta.capture_time.as_deref(), Some("2026-01-15 10:00:00"));

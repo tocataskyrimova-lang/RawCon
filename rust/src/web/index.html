@@ -108,7 +108,7 @@
       </div>
       <div style="margin-top:10px">
         <label>Профиль:</label>
-        <select id="profileSelect"><option>UNIVERSAL</option><option>QUALITY</option></select>
+        <select id="profileSelect"><option>UNIVERSAL</option><option>QUALITY</option><option>BALANCED</option><option>COMPACT</option></select>
         <label style="margin-left:10px"><input type="checkbox" id="chkExternal"> Использовать внешний RAW-декодер (если найден рядом с exe)</label>
       </div>
       <div style="margin-top:10px">
@@ -119,6 +119,7 @@
       </div>
       <progress id="jobBar" max="100" value="0"></progress>
       <div class="muted" id="jobLabel">Готово к сканированию.</div>
+      <div><span id="lowResBadge" class="badge partial hidden"></span> <span id="profileNote" class="muted hidden"></span></div>
       <div id="convertResult"></div>
     </div>
   </section>
@@ -328,6 +329,20 @@ async function pollJob() {
   $("jobLabel2").textContent = label;
   $("jobBar").value = pct;
   $("jobLabel").textContent = label;
+  // В4-5: live low-res badge (P1-5) + profile note from the finished
+  // convert result (P1-6; BALANCED/COMPACT are JPEG fallbacks).
+  const lb = $("lowResBadge");
+  if (lb) {
+    const n = j.low_res_previews || 0;
+    lb.textContent = `low-res превью: ${n} (<2000px)`;
+    lb.classList.toggle("hidden", n === 0);
+  }
+  const pn = $("profileNote");
+  if (pn) {
+    const t = (j.result && j.result.profile_note) || "";
+    pn.textContent = t ? `Профиль: ${t}` : "";
+    pn.classList.toggle("hidden", !t);
+  }
   if (j.kind === "scan") {
     if (running && (j.phase === "inventory" || !j.total)) {
       // Unknown total yet: indeterminate (animated) progress bar.
@@ -390,6 +405,7 @@ function renderConvertResult(r) {
     ["Ошибок", r.errors ?? 0],
   ];
   if (r.stopped) rows.push(["Остановлено", "да"]);
+  if (r.profile_note) rows.push(["Примечание профиля", r.profile_note]);
   const box = $("convertResult");
   box.innerHTML = statCard("Конвертация завершена", rows, r.error_messages);
   const btn = document.createElement("button");

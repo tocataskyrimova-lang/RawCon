@@ -73,6 +73,7 @@ pub fn bench_scan(
         "drive_type": timings.drive_type.get(),
         "inventory_threads": timings.inventory_threads.get(),
         "exif_threads": timings.exif_threads.get(),
+        "exif_fallback_1mb": crate::exif::exif_1mb_fallback_count(),
     })
 }
 
