@@ -754,43 +754,81 @@ function lazyThumb(img, url) {
   if (thumbIO) { img.dataset.src = url; thumbIO.observe(img); }
   else { img.src = url; }
 }
-function renderSession(s) {
-  $("sessTitle").textContent = `${s.session_id} · ${s.relative_dir}`;
-  currentPhotos = (s.photos || []).filter(p => p.derivative_path);
-  const box = $("thumbs");
-  box.innerHTML = "";
-  currentPhotos.forEach((p, i) => {
-    const fig = document.createElement("figure");
-    const img = document.createElement("img");
-    lazyThumb(img, "/api/thumb?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id));
-    img.addEventListener("click", () => openPhoto(i));
-    const cap = document.createElement("figcaption");
-    const nameDiv = document.createElement("div");
-    nameDiv.textContent = p.filename || p.photo_id;
-    cap.appendChild(nameDiv);
-    if (p.derivative_width) {
-      const dimDiv = document.createElement("div");
-      dimDiv.className = "muted";
-      dimDiv.textContent = `${p.derivative_width}×${p.derivative_height}`;
-      cap.appendChild(dimDiv);
-    }
-    const exif = exifLine(p);
-    if (exif) {
-      const exifDiv = document.createElement("div");
-      exifDiv.className = "exif";
-      exifDiv.textContent = exif;
-      cap.appendChild(exifDiv);
-    }
-    const btn = document.createElement("button");
-    btn.textContent = "Открыть оригинал";
-    btn.addEventListener("click", async () => {
-      const r = await postJson("/api/open-original", { photo_id: p.photo_id, db_root: $("dbRootInput").value.trim() });
-      if (r.error) alert(r.error);
-    });
-    fig.appendChild(img); fig.appendChild(cap); fig.appendChild(btn);
-    box.appendChild(fig);
+// В2-2: photos are fetched paginated from /api/session/{id}/photos;
+// /api/search carries session metadata only.
+let photosLoadSeq = 0;
+let photosMore = null; // {sessionId, offset, total} of the open session
+function photoFigure(p, i) {
+  const fig = document.createElement("figure");
+  const img = document.createElement("img");
+  lazyThumb(img, "/api/thumb?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id));
+  img.addEventListener("click", () => openPhoto(i));
+  const cap = document.createElement("figcaption");
+  const nameDiv = document.createElement("div");
+  nameDiv.textContent = p.filename || p.photo_id;
+  cap.appendChild(nameDiv);
+  if (p.derivative_width) {
+    const dimDiv = document.createElement("div");
+    dimDiv.className = "muted";
+    dimDiv.textContent = `${p.derivative_width}×${p.derivative_height}`;
+    cap.appendChild(dimDiv);
+  }
+  const exif = exifLine(p);
+  if (exif) {
+    const exifDiv = document.createElement("div");
+    exifDiv.className = "exif";
+    exifDiv.textContent = exif;
+    cap.appendChild(exifDiv);
+  }
+  const btn = document.createElement("button");
+  btn.textContent = "Открыть оригинал";
+  btn.addEventListener("click", async () => {
+    const r = await postJson("/api/open-original", { photo_id: p.photo_id, db_root: $("dbRootInput").value.trim() });
+    if (r.error) alert(r.error);
   });
+  fig.appendChild(img); fig.appendChild(cap); fig.appendChild(btn);
+  return fig;
+}
+async function loadPhotoPage(s, box, mySeq) {
+  const PAGE = 500;
+  const ctx = photosMore;
+  if (!ctx) return;
+  const r = await api("/api/session/" + encodeURIComponent(ctx.sessionId) + "/photos?db_root=" + dbParam() + "&offset=" + ctx.offset + "&limit=" + PAGE);
+  if (mySeq !== photosLoadSeq) return; // superseded by a newer selection
+  if (r.error) {
+    box.innerHTML = `<div class='muted'>Ошибка: ${esc(r.error)}</div>`;
+    photosMore = null;
+    return;
+  }
+  ctx.total = r.total || 0;
+  (r.photos || []).filter(p => p.derivative_path).forEach(p => {
+    const i = currentPhotos.length;
+    currentPhotos.push(p);
+    box.appendChild(photoFigure(p, i));
+  });
+  ctx.offset += (r.photos || []).length;
+  const old = document.getElementById("btnMorePhotos");
+  if (old) old.remove();
+  if (ctx.offset < ctx.total) {
+    const btn = document.createElement("button");
+    btn.id = "btnMorePhotos";
+    btn.className = "secondary";
+    btn.textContent = `Показать ещё кадры (${ctx.offset} из ${ctx.total})`;
+    btn.addEventListener("click", () => loadPhotoPage(s, box, mySeq));
+    box.parentNode.insertBefore(btn, box.nextSibling);
+  }
   if (!box.children.length) box.innerHTML = "<div class='muted'>Нет готовых Img для этой съёмки.</div>";
+}
+async function renderSession(s) {
+  const mySeq = ++photosLoadSeq;
+  $("sessTitle").textContent = `${s.session_id} · ${s.relative_dir}`;
+  const box = $("thumbs");
+  box.innerHTML = "<div class='muted'>Загрузка кадров…</div>";
+  const old = document.getElementById("btnMorePhotos");
+  if (old) old.remove();
+  currentPhotos = [];
+  photosMore = { sessionId: s.session_id, offset: 0, total: 0 };
+  await loadPhotoPage(s, box, mySeq);
 }
 
 // --- lightbox ---

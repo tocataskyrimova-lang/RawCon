@@ -606,6 +606,9 @@ fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<At
         ("GET", "/api/organize/pending") => handle_pending(&mut stream, state, &req.query),
         ("POST", "/api/assemble") => handle_assemble(&mut stream, state, &req.body),
         ("GET", "/api/search") => handle_search(&mut stream, state, &req.query),
+        ("GET", p) if p.starts_with("/api/session/") && p.ends_with("/photos") => {
+            handle_session_photos(&mut stream, state, &req.query, p)
+        }
         ("GET", "/api/image") => handle_image(&mut stream, state, &req.query),
         ("GET", "/api/thumb") => handle_thumb(&mut stream, state, &req.query),
         ("POST", "/api/open-original") => handle_open_original(&mut stream, state, &req.body),
@@ -946,8 +949,11 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
     sql.push_str(" ORDER BY s.started_at DESC");
 
     // Positional-param query (rebuilt SQL with ? placeholders in same order).
+    // В2-2: metadata only — photos are served paginated by
+    // /api/session/{id}/photos; cover is a single indexed subquery here.
     let mut psql = String::from(
-        "SELECT s.session_id,s.short_id,s.date_folder,s.started_at,s.ended_at,s.photo_count,s.completeness_status,s.relative_dir,s.camera_model \
+        "SELECT s.session_id,s.short_id,s.date_folder,s.started_at,s.ended_at,s.photo_count,s.completeness_status,s.relative_dir,s.camera_model, \
+         (SELECT p2.photo_id FROM photos p2 JOIN derivatives d2 ON d2.photo_id=p2.photo_id WHERE p2.session_id=s.session_id ORDER BY p2.frame_seq LIMIT 1) \
          FROM sessions s WHERE s.status='ACTIVE'",
     );
     if !conds.is_empty() {
@@ -974,40 +980,6 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 let sid: String = row.get(0)?;
-                // photos for this session
-                let photos: Vec<serde_json::Value> = {
-                    let mut pst = conn.prepare(
-                        "SELECT p.photo_id, p.capture_time, p.camera_model, \
-                         (SELECT ol.original_filename FROM original_locations ol WHERE ol.photo_id=p.photo_id LIMIT 1), \
-                         (SELECT d.relative_path FROM derivatives d WHERE d.photo_id=p.photo_id ORDER BY d.derivative_id LIMIT 1), \
-                         (SELECT d.width FROM derivatives d WHERE d.photo_id=p.photo_id ORDER BY d.derivative_id LIMIT 1), \
-                         (SELECT d.height FROM derivatives d WHERE d.photo_id=p.photo_id ORDER BY d.derivative_id LIMIT 1), \
-                         p.iso, p.exposure_time, p.f_number, p.lens_model, p.frame_seq \
-                         FROM photos p WHERE p.session_id=?1 ORDER BY p.frame_seq",
-                    )?;
-                    let prows = pst.query_map(params![sid], |r| {
-                        Ok(serde_json::json!({
-                            "photo_id": r.get::<_, String>(0)?,
-                            "capture_time": r.get::<_, Option<String>>(1)?,
-                            "camera_model": r.get::<_, Option<String>>(2)?,
-                            "filename": r.get::<_, Option<String>>(3)?,
-                            "derivative_path": r.get::<_, Option<String>>(4)?,
-                            "derivative_width": r.get::<_, Option<i64>>(5)?,
-                            "derivative_height": r.get::<_, Option<i64>>(6)?,
-                            "iso": r.get::<_, Option<i64>>(7)?,
-                            "exposure_time": r.get::<_, Option<String>>(8)?,
-                            "f_number": r.get::<_, Option<f64>>(9)?,
-                            "lens_model": r.get::<_, Option<String>>(10)?,
-                            "frame_seq": r.get::<_, Option<i64>>(11)?,
-                        }))
-                    })?;
-                    prows.flatten().collect()
-                };
-                let cover = photos
-                    .iter()
-                    .find(|p| p.get("derivative_path").and_then(|x| x.as_str()).is_some())
-                    .and_then(|p| p.get("photo_id"))
-                    .cloned();
                 out.push(serde_json::json!({
                     "session_id": sid,
                     "short_id": row.get::<_, String>(1)?,
@@ -1018,46 +990,30 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
                     "completeness_status": row.get::<_, String>(6)?,
                     "relative_dir": row.get::<_, String>(7)?,
                     "camera_model": row.get::<_, Option<String>>(8)?,
-                    "cover_photo_id": cover,
-                    "photos": photos,
+                    "cover_photo_id": row.get::<_, Option<String>>(9)?,
                 }));
             }
             Ok(out)
         };
         let like = format!("%{q}%");
-        let res: rusqlite::Result<Vec<serde_json::Value>> = if !camera.is_empty() && !year.is_empty() && !month.is_empty() && !q.is_empty() {
-            collect(&[&camera, &year, &month, &like, &like, &like])
-        } else if !camera.is_empty() && !year.is_empty() && !month.is_empty() {
-            collect(&[&camera, &year, &month])
-        } else if !camera.is_empty() && !year.is_empty() && !q.is_empty() {
-            collect(&[&camera, &year, &like, &like, &like])
-        } else if !camera.is_empty() && !month.is_empty() && !q.is_empty() {
-            collect(&[&camera, &month, &like, &like, &like])
-        } else if !year.is_empty() && !month.is_empty() && !q.is_empty() {
-            collect(&[&year, &month, &like, &like, &like])
-        } else if !camera.is_empty() && !year.is_empty() {
-            collect(&[&camera, &year])
-        } else if !camera.is_empty() && !month.is_empty() {
-            collect(&[&camera, &month])
-        } else if !camera.is_empty() && !q.is_empty() {
-            collect(&[&camera, &like, &like, &like])
-        } else if !year.is_empty() && !month.is_empty() {
-            collect(&[&year, &month])
-        } else if !year.is_empty() && !q.is_empty() {
-            collect(&[&year, &like, &like, &like])
-        } else if !month.is_empty() && !q.is_empty() {
-            collect(&[&month, &like, &like, &like])
-        } else if !camera.is_empty() {
-            collect(&[&camera])
-        } else if !year.is_empty() {
-            collect(&[&year])
-        } else if !month.is_empty() {
-            collect(&[&month])
-        } else if !q.is_empty() {
-            collect(&[&like, &like, &like])
-        } else {
-            collect(&[])
-        };
+        // В2-2 (backlog P2-1): params built dynamically in condition order
+        // (camera, year, month, q×3) instead of the old 15-branch cascade.
+        let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        if !camera.is_empty() {
+            args.push(&camera);
+        }
+        if !year.is_empty() {
+            args.push(&year);
+        }
+        if !month.is_empty() {
+            args.push(&month);
+        }
+        if !q.is_empty() {
+            args.push(&like);
+            args.push(&like);
+            args.push(&like);
+        }
+        let res: rusqlite::Result<Vec<serde_json::Value>> = collect(&args);
         match res {
             Ok(v) => sessions = v,
             Err(e) => return respond_json(stream, 500, &err_json(&e.to_string())),
@@ -1069,6 +1025,86 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
         "cameras": cameras,
         "years": years,
         "db_root": root.to_string_lossy(),
+    }))
+}
+
+/// В2-2: one page of a session's photos (single JOINs on MIN(rowid/
+/// derivative_id) instead of per-row correlated subqueries).
+/// GET /api/session/{id}/photos?offset=&limit= (limit clamped 1..=500).
+fn handle_session_photos(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<String, String>, path: &str) -> std::io::Result<()> {
+    let root = resolve_db_root(state, query);
+    let Some(conn) = open_readonly_db(&root) else {
+        return respond_json(stream, 404, &err_json("database not found"));
+    };
+    let session_id = percent_decode(
+        path.strip_prefix("/api/session/")
+            .and_then(|s| s.strip_suffix("/photos"))
+            .unwrap_or(""),
+    );
+    if session_id.is_empty() {
+        return respond_json(stream, 400, &err_json("session id is required"));
+    }
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE session_id=?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    if exists.unwrap_or(0) == 0 {
+        return respond_json(stream, 404, &err_json("session not found"));
+    }
+    let offset: i64 = query.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0).max(0);
+    let limit: i64 = query
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let total: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM photos WHERE session_id=?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let mut st = match conn.prepare(
+        "SELECT p.photo_id, p.capture_time, p.camera_model, ol.original_filename, \
+         d.relative_path, d.width, d.height, p.iso, p.exposure_time, p.f_number, p.lens_model, p.frame_seq \
+         FROM photos p \
+         LEFT JOIN original_locations ol ON ol.rowid=(SELECT MIN(rowid) FROM original_locations WHERE photo_id=p.photo_id) \
+         LEFT JOIN derivatives d ON d.derivative_id=(SELECT MIN(derivative_id) FROM derivatives WHERE photo_id=p.photo_id) \
+         WHERE p.session_id=?1 ORDER BY p.frame_seq LIMIT ?2 OFFSET ?3",
+    ) {
+        Ok(s) => s,
+        Err(e) => return respond_json(stream, 500, &err_json(&e.to_string())),
+    };
+    let rows = st.query_map(params![session_id, limit, offset], |r| {
+        Ok(serde_json::json!({
+            "photo_id": r.get::<_, String>(0)?,
+            "capture_time": r.get::<_, Option<String>>(1)?,
+            "camera_model": r.get::<_, Option<String>>(2)?,
+            "filename": r.get::<_, Option<String>>(3)?,
+            "derivative_path": r.get::<_, Option<String>>(4)?,
+            "derivative_width": r.get::<_, Option<i64>>(5)?,
+            "derivative_height": r.get::<_, Option<i64>>(6)?,
+            "iso": r.get::<_, Option<i64>>(7)?,
+            "exposure_time": r.get::<_, Option<String>>(8)?,
+            "f_number": r.get::<_, Option<f64>>(9)?,
+            "lens_model": r.get::<_, Option<String>>(10)?,
+            "frame_seq": r.get::<_, Option<i64>>(11)?,
+        }))
+    });
+    let photos: Vec<serde_json::Value> = match rows {
+        Ok(r) => r.flatten().collect(),
+        Err(e) => return respond_json(stream, 500, &err_json(&e.to_string())),
+    };
+    respond_json(stream, 200, &serde_json::json!({
+        "session_id": session_id,
+        "photos": photos,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
     }))
 }
 
@@ -1360,6 +1396,91 @@ mod tests {
         let (code2, _, body2) = http_get_bytes(port, "/api/thumb?photo_id=PHO_TEST");
         assert_eq!(code2, 200);
         assert_eq!(body, body2);
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// В2-2: /api/search returns session metadata only (no embedded photos);
+    /// photos come paginated from /api/session/{id}/photos. Filter combos
+    /// go through the dynamic params path.
+    #[test]
+    fn search_is_metadata_only_and_photos_paginate() {
+        let dir = std::env::temp_dir().join(format!("rawcon-search2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photon = dir.join(".photon");
+        std::fs::create_dir_all(&photon).unwrap();
+        {
+            let conn = Connection::open(photon.join("photon.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, short_id TEXT, date_folder TEXT, started_at TEXT, ended_at TEXT, photo_count INTEGER, completeness_status TEXT, relative_dir TEXT, camera_model TEXT, status TEXT);
+                 CREATE TABLE photos (photo_id TEXT PRIMARY KEY, session_id TEXT, capture_time TEXT, camera_model TEXT, iso INTEGER, exposure_time TEXT, f_number REAL, lens_model TEXT, frame_seq INTEGER);
+                 CREATE TABLE derivatives (derivative_id INTEGER PRIMARY KEY, photo_id TEXT, relative_path TEXT, width INTEGER, height INTEGER, file_size INTEGER);
+                 CREATE TABLE original_locations (photo_id TEXT, original_filename TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions VALUES ('SHOOT_X','X','2026/01','2026-01-15 10:00:00','2026-01-15 11:00:00',3,'PARTIAL','2026/01/2026-01-15_SHOOT_X','EOS R5','ACTIVE')",
+                [],
+            )
+            .unwrap();
+            for i in 1..=3_i64 {
+                conn.execute(
+                    "INSERT INTO photos VALUES (?1,'SHOOT_X','2026-01-15 10:00:00','EOS R5',100,'1/125',2.8,'RF',?2)",
+                    params![format!("PHO_{i}"), i],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO derivatives VALUES (?1,?2,?3,800,400,1234)",
+                    params![i, format!("PHO_{i}"), format!("PHOTO/{i}.jpg")],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO original_locations VALUES (?1,?2)",
+                    params![format!("PHO_{i}"), format!("DSC{i}.ARW")],
+                )
+                .unwrap();
+            }
+        }
+
+        let (listener, port) = bind(0).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AppState::new(dir.clone()));
+        let sd = shutdown.clone();
+        let handle = std::thread::spawn(move || serve_listener(listener, state, sd));
+
+        let (code, resp) = http_get(port, "/api/search");
+        assert_eq!(code, 200);
+        let body: serde_json::Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
+        let sessions = body["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 1, "{body}");
+        assert!(sessions[0].get("photos").is_none(), "search must not embed photos: {body}");
+        assert_eq!(sessions[0]["cover_photo_id"], "PHO_1");
+
+        // Filter combination through the dynamic-params path.
+        let (code, resp) = http_get(port, "/api/search?camera=EOS%20R5&year=2026");
+        assert_eq!(code, 200);
+        assert!(resp.contains("SHOOT_X"), "{resp}");
+        let (code, resp) = http_get(port, "/api/search?camera=Nope");
+        assert_eq!(code, 200);
+        assert!(!resp.contains("SHOOT_X"), "{resp}");
+
+        // Pagination: limit=2 then offset=2.
+        let (code, resp) = http_get(port, "/api/session/SHOOT_X/photos?offset=0&limit=2");
+        assert_eq!(code, 200);
+        let body: serde_json::Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
+        assert_eq!(body["total"], 3, "{body}");
+        assert_eq!(body["photos"].as_array().unwrap().len(), 2, "{body}");
+        assert_eq!(body["photos"][0]["filename"], "DSC1.ARW", "{body}");
+        let (code, resp) = http_get(port, "/api/session/SHOOT_X/photos?offset=2&limit=2");
+        assert_eq!(code, 200);
+        let body: serde_json::Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
+        assert_eq!(body["photos"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["photos"][0]["photo_id"], "PHO_3", "{body}");
+
+        let (code404, _) = http_get(port, "/api/session/NOPE/photos");
+        assert_eq!(code404, 404);
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
