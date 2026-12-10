@@ -49,7 +49,7 @@ New-Item -ItemType Directory -Force -Path `
     (Join-Path $Node 'PHOTO') | Out-Null
 
 Write-Host 'Initializing empty archive database in portable node ...'
-& $VenvPython -c "import sys; sys.path.insert(0, 'src'); from pathlib import Path; from rawcon.core.database import ArchiveDatabase; ArchiveDatabase(Path(sys.argv[1]) / '.photon' / 'photon.db').close()" $Node
+& $VenvPython -c "import sys; sys.path.insert(0, '.'); from pathlib import Path; from rawcon.core.database import ArchiveDatabase; ArchiveDatabase(Path(sys.argv[1]) / '.photon' / 'photon.db').close()" $Node
 if ($LASTEXITCODE -ne 0) { throw 'archive init failed' }
 if (-not (Test-Path (Join-Path $Node '.photon\photon.db'))) { throw 'photon.db was not created in portable node' }
 

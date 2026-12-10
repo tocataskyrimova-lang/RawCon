@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from rawcon.core.associations import associate, score_pair
 from rawcon.core.sessions import allocate_session_id, compute_session_fingerprint, plan_sessions

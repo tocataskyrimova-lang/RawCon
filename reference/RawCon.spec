@@ -37,7 +37,7 @@ hiddenimports += [
 
 a = Analysis(
     ["app.py"],
-    pathex=["src"],
+    pathex=["."],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

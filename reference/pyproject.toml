@@ -23,4 +23,4 @@ telemetry = ["psutil>=5.9"]
 rawcon = "rawcon.cli:main"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
