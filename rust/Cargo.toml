@@ -37,3 +37,6 @@ strip = true
 # panic = "unwind". With "abort" a panicking background job would take the
 # whole server (and the Web UI) down instead of being reported as an error.
 panic = "unwind"
+
+[dev-dependencies]
+serde_json = "1"
