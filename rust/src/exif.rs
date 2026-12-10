@@ -45,7 +45,10 @@ struct Tiff<'a> {
 
 impl<'a> Tiff<'a> {
     fn hit(&self, off: usize, len: usize) -> bool {
-        let ok = off.checked_add(len).map(|e| e <= self.data.len()).unwrap_or(false);
+        let ok = off
+            .checked_add(len)
+            .map(|e| e <= self.data.len())
+            .unwrap_or(false);
         if !ok {
             self.truncated.set(true);
         }
@@ -85,7 +88,8 @@ impl<'a> Tiff<'a> {
         };
         for i in 0..count {
             let e = offset + 2 + i * 12;
-            let (Some(tag), Some(typ), Some(cnt)) = (self.u16(e), self.u16(e + 2), self.u32(e + 4)) else {
+            let (Some(tag), Some(typ), Some(cnt)) = (self.u16(e), self.u16(e + 2), self.u32(e + 4))
+            else {
                 continue;
             };
             if tag == 0x8769 {
@@ -172,8 +176,16 @@ impl<'a> Tiff<'a> {
                         .filter_map(|k| {
                             let o = voff + k * 8;
                             let signed = typ == 10;
-                            let n = if signed { self.i32(o)? as i64 } else { self.u32(o)? as i64 };
-                            let d = if signed { self.i32(o + 4)? as i64 } else { self.u32(o + 4)? as i64 };
+                            let n = if signed {
+                                self.i32(o)? as i64
+                            } else {
+                                self.u32(o)? as i64
+                            };
+                            let d = if signed {
+                                self.i32(o + 4)? as i64
+                            } else {
+                                self.u32(o + 4)? as i64
+                            };
                             Some((n, d))
                         })
                         .collect(),
@@ -233,7 +245,7 @@ impl<'a> Tiff<'a> {
     }
 }
 
-fn get_str<'m>(map: &'m HashMap<u16, Val>, tag: u16) -> Option<String> {
+fn get_str(map: &HashMap<u16, Val>, tag: u16) -> Option<String> {
     match map.get(&tag) {
         Some(Val::Ascii(s)) => {
             let t = s.trim().trim_matches('\0').trim();
@@ -377,7 +389,11 @@ fn parse_tiff_trunc(data: &[u8]) -> (Option<Meta>, bool) {
         b"MM" => false,
         _ => return (None, false),
     };
-    let t = Tiff { data, le, truncated: std::cell::Cell::new(false) };
+    let t = Tiff {
+        data,
+        le,
+        truncated: std::cell::Cell::new(false),
+    };
     if t.u16(2) != Some(42) {
         return (None, t.truncated.get());
     }
@@ -440,7 +456,11 @@ pub fn extract_embedded_jpeg(path: &Path) -> Option<Vec<u8>> {
         b"MM" => false,
         _ => return None,
     };
-    let t = Tiff { data: &head, le, truncated: std::cell::Cell::new(false) };
+    let t = Tiff {
+        data: &head,
+        le,
+        truncated: std::cell::Cell::new(false),
+    };
 
     // Collect candidate range groups per IFD.
     let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
@@ -495,7 +515,8 @@ pub fn extract_embedded_jpeg(path: &Path) -> Option<Vec<u8>> {
             let offs = get_longs(0x0111);
             let lens = get_longs(0x0117);
             if !offs.is_empty() && offs.len() == lens.len() {
-                let strips: Vec<(usize, usize)> = offs.into_iter().zip(lens).filter(|(_, l)| *l > 0).collect();
+                let strips: Vec<(usize, usize)> =
+                    offs.into_iter().zip(lens).filter(|(_, l)| *l > 0).collect();
                 if !strips.is_empty() {
                     groups.push(strips);
                 }
@@ -612,44 +633,102 @@ pub fn build_exif_tiff(meta: &Meta) -> Vec<u8> {
         s
     });
     if let Some(v) = &meta.make {
-        ifd0.push(Entry { tag: 0x010F, typ: 2, count: (v.len() + 1) as u32, val: EntryVal::Ascii(v.clone()) });
+        ifd0.push(Entry {
+            tag: 0x010F,
+            typ: 2,
+            count: (v.len() + 1) as u32,
+            val: EntryVal::Ascii(v.clone()),
+        });
     }
     if let Some(v) = &meta.model {
-        ifd0.push(Entry { tag: 0x0110, typ: 2, count: (v.len() + 1) as u32, val: EntryVal::Ascii(v.clone()) });
+        ifd0.push(Entry {
+            tag: 0x0110,
+            typ: 2,
+            count: (v.len() + 1) as u32,
+            val: EntryVal::Ascii(v.clone()),
+        });
     }
-    ifd0.push(Entry { tag: 0x0112, typ: 3, count: 1, val: EntryVal::Short(1) });
+    ifd0.push(Entry {
+        tag: 0x0112,
+        typ: 3,
+        count: 1,
+        val: EntryVal::Short(1),
+    });
     if let Some(v) = &exif_dt {
-        ifd0.push(Entry { tag: 0x0132, typ: 2, count: (v.len() + 1) as u32, val: EntryVal::Ascii(v.clone()) });
+        ifd0.push(Entry {
+            tag: 0x0132,
+            typ: 2,
+            count: (v.len() + 1) as u32,
+            val: EntryVal::Ascii(v.clone()),
+        });
     }
-    if let Some(exp) = meta.exposure_time.as_ref().and_then(|s| parse_exposure_rational(s)) {
-        ifd1.push(Entry { tag: 0x829A, typ: 5, count: 1, val: EntryVal::Rational(exp.0, exp.1) });
+    if let Some(exp) = meta
+        .exposure_time
+        .as_ref()
+        .and_then(|s| parse_exposure_rational(s))
+    {
+        ifd1.push(Entry {
+            tag: 0x829A,
+            typ: 5,
+            count: 1,
+            val: EntryVal::Rational(exp.0, exp.1),
+        });
     }
     if let Some(f) = meta.f_number {
         let num = (f * 100.0).round() as u32;
-        ifd1.push(Entry { tag: 0x829D, typ: 5, count: 1, val: EntryVal::Rational(num, 100) });
+        ifd1.push(Entry {
+            tag: 0x829D,
+            typ: 5,
+            count: 1,
+            val: EntryVal::Rational(num, 100),
+        });
     }
     if let Some(iso) = meta.iso {
         if (0..=65535).contains(&iso) {
-            ifd1.push(Entry { tag: 0x8827, typ: 3, count: 1, val: EntryVal::Short(iso as u16) });
+            ifd1.push(Entry {
+                tag: 0x8827,
+                typ: 3,
+                count: 1,
+                val: EntryVal::Short(iso as u16),
+            });
         }
     }
     if let Some(v) = &exif_dt {
-        ifd1.push(Entry { tag: 0x9003, typ: 2, count: (v.len() + 1) as u32, val: EntryVal::Ascii(v.clone()) });
+        ifd1.push(Entry {
+            tag: 0x9003,
+            typ: 2,
+            count: (v.len() + 1) as u32,
+            val: EntryVal::Ascii(v.clone()),
+        });
     }
     if let Some(v) = &meta.lens {
-        ifd1.push(Entry { tag: 0xA434, typ: 2, count: (v.len() + 1) as u32, val: EntryVal::Ascii(v.clone()) });
+        ifd1.push(Entry {
+            tag: 0xA434,
+            typ: 2,
+            count: (v.len() + 1) as u32,
+            val: EntryVal::Ascii(v.clone()),
+        });
     }
     ifd0.sort_by_key(|e| e.tag);
     ifd1.sort_by_key(|e| e.tag);
 
     let has_exif_ifd = !ifd1.is_empty();
     if has_exif_ifd {
-        ifd0.push(Entry { tag: 0x8769, typ: 4, count: 1, val: EntryVal::Long(0) });
+        ifd0.push(Entry {
+            tag: 0x8769,
+            typ: 4,
+            count: 1,
+            val: EntryVal::Long(0),
+        });
         ifd0.sort_by_key(|e| e.tag);
     }
     let ifd0_size = 2 + ifd0.len() * 12 + 4;
     let ifd1_offset = 8 + ifd0_size;
-    let ifd1_size = if has_exif_ifd { 2 + ifd1.len() * 12 + 4 } else { 0 };
+    let ifd1_size = if has_exif_ifd {
+        2 + ifd1.len() * 12 + 4
+    } else {
+        0
+    };
     if has_exif_ifd {
         for e in ifd0.iter_mut() {
             if e.tag == 0x8769 {
@@ -786,7 +865,8 @@ mod tests {
         let img = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 120, 40]));
         let mut buf: Vec<u8> = Vec::new();
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut buf), 90);
-        enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+        enc.encode_image(&image::DynamicImage::ImageRgb8(img))
+            .unwrap();
         let injected = inject_into_jpeg(buf, &meta);
         let parsed = parse_metadata_bytes(&injected).expect("re-parse injected EXIF");
         assert_eq!(parsed.make.as_deref(), Some("Canon"));
@@ -806,10 +886,10 @@ mod tests {
         //          Make="Sony" }, then thumb bytes, then big JPEG, then "Sony\0".
         let thumb: Vec<u8> = std::iter::once(0xFF)
             .chain(std::iter::once(0xD8))
-            .chain(std::iter::repeat(0x11).take(18))
+            .chain(std::iter::repeat_n(0x11, 18))
             .collect(); // 20 bytes
         let mut big: Vec<u8> = vec![0xFF, 0xD8];
-        big.extend(std::iter::repeat(0x22).take(298)); // 300 bytes total
+        big.extend(std::iter::repeat_n(0x22, 298)); // 300 bytes total
         let subifd_off = 8 + 2 + 3 * 12 + 4; // 50
         let thumb_off = subifd_off + 2 + 4 * 12 + 4; // 104
         let big_off = thumb_off + thumb.len();

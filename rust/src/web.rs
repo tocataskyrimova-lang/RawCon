@@ -99,7 +99,11 @@ impl AppState {
         match result {
             Ok(v) => {
                 let stopped = v.get("stopped").and_then(|x| x.as_bool()).unwrap_or(false);
-                job.status = if stopped { "stopped".into() } else { "done".into() };
+                job.status = if stopped {
+                    "stopped".into()
+                } else {
+                    "done".into()
+                };
                 job.result = Some(v);
             }
             Err(e) => {
@@ -135,28 +139,55 @@ impl AppState {
         let job = self.job.lock().unwrap();
         let ctrl = self.control.lock().unwrap().clone();
         let running = job.status == "running";
-        let (ctrl_done, ctrl_total, ctrl_current, ctrl_converted, ctrl_skipped, ctrl_errors, ctrl_low_res) =
-            match &ctrl {
-                Some(c) => (
-                    c.done.load(Ordering::Relaxed),
-                    c.total.load(Ordering::Relaxed),
-                    c.current.lock().map(|g| g.clone()).unwrap_or_default(),
-                    c.converted.load(Ordering::Relaxed),
-                    c.skipped.load(Ordering::Relaxed),
-                    c.errors.load(Ordering::Relaxed),
-                    c.low_res.load(Ordering::Relaxed),
-                ),
-                None => (0, 0, String::new(), 0, 0, 0, 0),
-            };
+        let (
+            ctrl_done,
+            ctrl_total,
+            ctrl_current,
+            ctrl_converted,
+            ctrl_skipped,
+            ctrl_errors,
+            ctrl_low_res,
+        ) = match &ctrl {
+            Some(c) => (
+                c.done.load(Ordering::Relaxed),
+                c.total.load(Ordering::Relaxed),
+                c.current.lock().map(|g| g.clone()).unwrap_or_default(),
+                c.converted.load(Ordering::Relaxed),
+                c.skipped.load(Ordering::Relaxed),
+                c.errors.load(Ordering::Relaxed),
+                c.low_res.load(Ordering::Relaxed),
+            ),
+            None => (0, 0, String::new(), 0, 0, 0, 0),
+        };
         // While running, live control counters win (inventory phase keeps
         // total == 0 with done == candidates found so far).
         let has_ctrl = ctrl.is_some();
-        let eff_done = if running && has_ctrl { ctrl_done } else { job.done };
-        let eff_total = if running && (has_ctrl || ctrl_total > 0) { ctrl_total } else { job.total };
-        let eff_converted = if running { ctrl_converted } else { job.converted };
-        let eff_skipped = if running { ctrl_skipped } else { job.skipped_done };
+        let eff_done = if running && has_ctrl {
+            ctrl_done
+        } else {
+            job.done
+        };
+        let eff_total = if running && (has_ctrl || ctrl_total > 0) {
+            ctrl_total
+        } else {
+            job.total
+        };
+        let eff_converted = if running {
+            ctrl_converted
+        } else {
+            job.converted
+        };
+        let eff_skipped = if running {
+            ctrl_skipped
+        } else {
+            job.skipped_done
+        };
         let eff_errors = if running { ctrl_errors } else { job.errors };
-        let eff_low_res = if running { ctrl_low_res } else { job.low_res_previews };
+        let eff_low_res = if running {
+            ctrl_low_res
+        } else {
+            job.low_res_previews
+        };
         let elapsed = job.started_at.map(|t| {
             let end = job.finished_at.unwrap_or_else(std::time::Instant::now);
             end.duration_since(t).as_secs_f64()
@@ -173,7 +204,11 @@ impl AppState {
             elapsed
         };
         // Activity rate: converted files for Stage 1, items done for other jobs.
-        let activity = if eff_converted > 0 { eff_converted } else { eff_done };
+        let activity = if eff_converted > 0 {
+            eff_converted
+        } else {
+            eff_done
+        };
         let fps = match phase_elapsed {
             Some(e) if e > 0.0 && activity > 0 => activity as f64 / e,
             _ => 0.0,
@@ -282,7 +317,6 @@ thread_local! {
     static KEEP_ALIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
@@ -382,7 +416,13 @@ fn read_request(stream: &mut TcpStream, idle_timeout: std::time::Duration) -> Op
         }
     }
     body.truncate(content_len);
-    Some(Request { method, path, query, body, keep_alive })
+    Some(Request {
+        method,
+        path,
+        query,
+        body,
+        keep_alive,
+    })
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -393,7 +433,13 @@ fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::
     respond_full(stream, code, ctype, body, "")
 }
 
-fn respond_full(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], extra_headers: &str) -> std::io::Result<()> {
+fn respond_full(
+    stream: &mut TcpStream,
+    code: u16,
+    ctype: &str,
+    body: &[u8],
+    extra_headers: &str,
+) -> std::io::Result<()> {
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",
@@ -402,8 +448,16 @@ fn respond_full(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], ext
         500 => "Internal Server Error",
         _ => "OK",
     };
-    let extra = if extra_headers.is_empty() { String::new() } else { format!("{extra_headers}\r\n") };
-    let conn_hdr = if KEEP_ALIVE.try_with(|c| c.get()).unwrap_or(false) { "keep-alive" } else { "close" };
+    let extra = if extra_headers.is_empty() {
+        String::new()
+    } else {
+        format!("{extra_headers}\r\n")
+    };
+    let conn_hdr = if KEEP_ALIVE.try_with(|c| c.get()).unwrap_or(false) {
+        "keep-alive"
+    } else {
+        "close"
+    };
     let head = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n{extra}\r\n",
         body.len()
@@ -427,9 +481,12 @@ fn err_json(msg: &str) -> serde_json::Value {
 fn browse_folder_dialog(title: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
         use windows_sys::Win32::UI::Shell::{
-            SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+            SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+            BROWSEINFOW,
         };
         unsafe {
             // COM apartment for the shell dialog; result ignored (already init ok).
@@ -473,7 +530,9 @@ fn browse_folder_dialog(title: &str) -> Option<String> {
 
 fn handle_browse_folder(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
-    let title = json_str(&v, "title").unwrap_or("Выберите папку").to_string();
+    let title = json_str(&v, "title")
+        .unwrap_or("Выберите папку")
+        .to_string();
     match browse_folder_dialog(&title) {
         Some(path) => respond_json(stream, 200, &serde_json::json!({"path": path})),
         None => respond_json(stream, 200, &serde_json::json!({"cancelled": true})),
@@ -533,7 +592,8 @@ where
         // profile sets panic="abort" (Cargo.toml), so in release builds a job
         // panic aborts the whole process instead of landing here — decide one
         // strategy (see docs/AUDIT.md backlog P0-1) before adding panicky code.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(st.clone(), ctrl)));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(st.clone(), ctrl)));
         let mapped = match result {
             Ok(r) => r,
             Err(_) => Err("job panicked".to_string()),
@@ -571,13 +631,21 @@ fn drain_on_close(stream: &mut TcpStream) {
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
-fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<AtomicBool>) -> std::io::Result<()> {
+fn handle_client(
+    mut stream: TcpStream,
+    state: &Arc<AppState>,
+    shutdown: &Arc<AtomicBool>,
+) -> std::io::Result<()> {
     // В2-3: keep-alive loop — one connection thread serves sequential
     // requests on the same socket until the client closes, the request
     // says Connection: close, or the server shuts down.
     let mut first = true;
     loop {
-        let idle = if first { std::time::Duration::from_secs(15) } else { std::time::Duration::from_secs(5) };
+        let idle = if first {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(5)
+        };
         first = false;
         let Some(req) = read_request(&mut stream, idle) else {
             break;
@@ -586,33 +654,60 @@ fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<At
         let keep_alive = req.keep_alive;
         let path = req.path.as_str();
         let result = match (req.method.as_str(), path) {
-        ("GET", "/") => {
-            let html = index_html();
-            respond(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes())
-        }
-        ("GET", "/api/version") => respond_json(&mut stream, 200, &serde_json::json!({
-            "version": crate::VERSION,
-            "package_version": env!("CARGO_PKG_VERSION"),
-            "commit": env!("RAWCON_COMMIT"),
-        })),
-        ("GET", "/api/state") => {
-            let root = resolve_db_root(state, &req.query);
-            let (has_db, sessions_count, photos_count, derivatives_count, derivatives_bytes, volumes_online, volumes_total) =
-                match open_cached_db(state, &root) {
+            ("GET", "/") => {
+                let html = index_html();
+                respond(
+                    &mut stream,
+                    200,
+                    "text/html; charset=utf-8",
+                    html.as_bytes(),
+                )
+            }
+            ("GET", "/api/version") => respond_json(
+                &mut stream,
+                200,
+                &serde_json::json!({
+                    "version": crate::VERSION,
+                    "package_version": env!("CARGO_PKG_VERSION"),
+                    "commit": env!("RAWCON_COMMIT"),
+                }),
+            ),
+            ("GET", "/api/state") => {
+                let root = resolve_db_root(state, &req.query);
+                let (
+                    has_db,
+                    sessions_count,
+                    photos_count,
+                    derivatives_count,
+                    derivatives_bytes,
+                    volumes_online,
+                    volumes_total,
+                ) = match open_cached_db(state, &root) {
                     Some(conn_arc) => {
                         let conn = conn_arc.lock().unwrap();
-                        let q1 = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+                        let q1 = |sql: &str| {
+                            conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0)
+                        };
                         let mounts: Vec<String> = {
                             let mut st = match conn.prepare("SELECT mount_point FROM volumes") {
                                 Ok(s) => s,
-                                Err(_) => return respond_json(&mut stream, 500, &err_json("db query failed")),
+                                Err(_) => {
+                                    return respond_json(
+                                        &mut stream,
+                                        500,
+                                        &err_json("db query failed"),
+                                    )
+                                }
                             };
                             st.query_map([], |r| r.get::<_, String>(0))
                                 .map(|rows| rows.flatten().collect())
                                 .unwrap_or_default()
                         };
                         let total = mounts.len() as i64;
-                        let online = mounts.iter().filter(|m| Path::new(m.as_str()).exists()).count() as i64;
+                        let online = mounts
+                            .iter()
+                            .filter(|m| Path::new(m.as_str()).exists())
+                            .count() as i64;
                         (
                             true,
                             count_sessions(&conn),
@@ -625,72 +720,78 @@ fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<At
                     }
                     None => (false, 0, 0, 0, 0, 0, 0),
                 };
-            respond_json(&mut stream, 200, &serde_json::json!({
-                "has_db": has_db,
-                "sessions_count": sessions_count,
-                "photos_count": photos_count,
-                "derivatives_count": derivatives_count,
-                "derivatives_bytes": derivatives_bytes,
-                "volumes_online": volumes_online,
-                "volumes_total": volumes_total,
-                "db_root": root.to_string_lossy(),
-                "has_sessions": sessions_count > 0,
-            }))
-        }
-        ("GET", "/api/drives") => {
-            let vols: Vec<serde_json::Value> = volume::list_connected_volumes()
-                .iter()
-                .map(|v| {
-                    serde_json::json!({
-                        "volume_id": v.volume_id,
-                        "mount_point": v.mount_point,
-                        "label": v.label,
-                        "filesystem": v.filesystem,
-                        "capacity_gb": v.capacity_bytes as f64 / 1073741824.0,
-                        "free_gb": v.free_bytes as f64 / 1073741824.0,
+                respond_json(
+                    &mut stream,
+                    200,
+                    &serde_json::json!({
+                        "has_db": has_db,
+                        "sessions_count": sessions_count,
+                        "photos_count": photos_count,
+                        "derivatives_count": derivatives_count,
+                        "derivatives_bytes": derivatives_bytes,
+                        "volumes_online": volumes_online,
+                        "volumes_total": volumes_total,
+                        "db_root": root.to_string_lossy(),
+                        "has_sessions": sessions_count > 0,
+                    }),
+                )
+            }
+            ("GET", "/api/drives") => {
+                let vols: Vec<serde_json::Value> = volume::list_connected_volumes()
+                    .iter()
+                    .map(|v| {
+                        serde_json::json!({
+                            "volume_id": v.volume_id,
+                            "mount_point": v.mount_point,
+                            "label": v.label,
+                            "filesystem": v.filesystem,
+                            "capacity_gb": v.capacity_bytes as f64 / 1073741824.0,
+                            "free_gb": v.free_bytes as f64 / 1073741824.0,
+                        })
                     })
-                })
-                .collect();
-            respond_json(&mut stream, 200, &serde_json::json!({"volumes": vols}))
-        }
-        ("GET", "/api/job/status") => respond_json(&mut stream, 200, &state.snapshot()),
-        ("POST", "/api/job/pause") => {
-            if let Some(c) = state.control.lock().unwrap().as_ref() {
-                c.set_paused(true);
+                    .collect();
+                respond_json(&mut stream, 200, &serde_json::json!({"volumes": vols}))
             }
-            respond_json(&mut stream, 200, &state.snapshot())
-        }
-        ("POST", "/api/job/resume") => {
-            if let Some(c) = state.control.lock().unwrap().as_ref() {
-                c.set_paused(false);
+            ("GET", "/api/job/status") => respond_json(&mut stream, 200, &state.snapshot()),
+            ("POST", "/api/job/pause") => {
+                if let Some(c) = state.control.lock().unwrap().as_ref() {
+                    c.set_paused(true);
+                }
+                respond_json(&mut stream, 200, &state.snapshot())
             }
-            respond_json(&mut stream, 200, &state.snapshot())
-        }
-        ("POST", "/api/job/stop") => {
-            if let Some(c) = state.control.lock().unwrap().as_ref() {
-                c.request_stop();
+            ("POST", "/api/job/resume") => {
+                if let Some(c) = state.control.lock().unwrap().as_ref() {
+                    c.set_paused(false);
+                }
+                respond_json(&mut stream, 200, &state.snapshot())
             }
-            respond_json(&mut stream, 200, &state.snapshot())
-        }
-        ("POST", "/api/browse-folder") => handle_browse_folder(&mut stream, &req.body),
-        ("POST", "/api/shutdown") => {
-            shutdown.store(true, Ordering::Relaxed);
-            respond_json(&mut stream, 200, &serde_json::json!({"ok": true}))
-        }
-        ("POST", "/api/scan") => handle_scan(&mut stream, state, &req.body),
-        ("POST", "/api/convert") => handle_convert(&mut stream, state, &req.body),
-        ("POST", "/api/organize") => handle_organize(&mut stream, state, &req.body),
-        ("POST", "/api/organize/preview") => handle_organize_preview(&mut stream, state, &req.body),
-        ("GET", "/api/organize/pending") => handle_pending(&mut stream, state, &req.query),
-        ("POST", "/api/assemble") => handle_assemble(&mut stream, state, &req.body),
-        ("GET", "/api/search") => handle_search(&mut stream, state, &req.query),
-        ("GET", p) if p.starts_with("/api/session/") && p.ends_with("/photos") => {
-            handle_session_photos(&mut stream, state, &req.query, p)
-        }
-        ("GET", "/api/image") => handle_image(&mut stream, state, &req.query),
-        ("GET", "/api/thumb") => handle_thumb(&mut stream, state, &req.query),
-        ("POST", "/api/open-original") => handle_open_original(&mut stream, state, &req.body),
-        _ => respond_json(&mut stream, 404, &err_json("not found")),
+            ("POST", "/api/job/stop") => {
+                if let Some(c) = state.control.lock().unwrap().as_ref() {
+                    c.request_stop();
+                }
+                respond_json(&mut stream, 200, &state.snapshot())
+            }
+            ("POST", "/api/browse-folder") => handle_browse_folder(&mut stream, &req.body),
+            ("POST", "/api/shutdown") => {
+                shutdown.store(true, Ordering::Relaxed);
+                respond_json(&mut stream, 200, &serde_json::json!({"ok": true}))
+            }
+            ("POST", "/api/scan") => handle_scan(&mut stream, state, &req.body),
+            ("POST", "/api/convert") => handle_convert(&mut stream, state, &req.body),
+            ("POST", "/api/organize") => handle_organize(&mut stream, state, &req.body),
+            ("POST", "/api/organize/preview") => {
+                handle_organize_preview(&mut stream, state, &req.body)
+            }
+            ("GET", "/api/organize/pending") => handle_pending(&mut stream, state, &req.query),
+            ("POST", "/api/assemble") => handle_assemble(&mut stream, state, &req.body),
+            ("GET", "/api/search") => handle_search(&mut stream, state, &req.query),
+            ("GET", p) if p.starts_with("/api/session/") && p.ends_with("/photos") => {
+                handle_session_photos(&mut stream, state, &req.query, p)
+            }
+            ("GET", "/api/image") => handle_image(&mut stream, state, &req.query),
+            ("GET", "/api/thumb") => handle_thumb(&mut stream, state, &req.query),
+            ("POST", "/api/open-original") => handle_open_original(&mut stream, state, &req.body),
+            _ => respond_json(&mut stream, 404, &err_json("not found")),
         };
         let _ = result;
         if !keep_alive || shutdown.load(Ordering::Relaxed) {
@@ -757,7 +858,11 @@ fn handle_scan(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -> st
     }
 }
 
-fn handle_convert(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -> std::io::Result<()> {
+fn handle_convert(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    body: &[u8],
+) -> std::io::Result<()> {
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     let Some(source) = json_str(&v, "source").map(PathBuf::from) else {
         return respond_json(stream, 400, &err_json("source is required"));
@@ -768,14 +873,25 @@ fn handle_convert(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) ->
     let dirs: Vec<String> = v
         .get("dirs")
         .and_then(|x| x.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     let profile = json_str(&v, "profile").unwrap_or("UNIVERSAL").to_string();
-    let use_external = v.get("use_external_decoder").and_then(|x| x.as_bool()).unwrap_or(false);
-    let verify_deep = v.get("verify_deep").and_then(|x| x.as_bool()).unwrap_or(false);
+    let use_external = v
+        .get("use_external_decoder")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let verify_deep = v
+        .get("verify_deep")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     let st = state.clone();
     match start_job(st, "convert", move |st2, control| {
-        let root = crate::scanner::strip_verbatim(&source.canonicalize().map_err(|e| e.to_string())?);
+        let root =
+            crate::scanner::strip_verbatim(&source.canonicalize().map_err(|e| e.to_string())?);
         let scan = crate::scanner::scan_light_with(
             &root,
             90,
@@ -812,8 +928,15 @@ fn handle_convert(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) ->
             job.total = total;
         };
         let stats = crate::convert::convert_files_ctrl(
-            &root, &files, &spec, &journal,
-            Some(&mut prog), Some(control), use_external, None, verify_deep,
+            &root,
+            &files,
+            &spec,
+            &journal,
+            Some(&mut prog),
+            Some(control),
+            use_external,
+            None,
+            verify_deep,
         )?;
         {
             let mut job = st2.job.lock().unwrap();
@@ -839,7 +962,11 @@ fn handle_convert(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) ->
     }
 }
 
-fn handle_organize(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -> std::io::Result<()> {
+fn handle_organize(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    body: &[u8],
+) -> std::io::Result<()> {
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     let Some(source) = json_str(&v, "source").map(PathBuf::from) else {
         return respond_json(stream, 400, &err_json("source is required"));
@@ -874,7 +1001,11 @@ fn handle_organize(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -
     }
 }
 
-fn handle_pending(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<String, String>) -> std::io::Result<()> {
+fn handle_pending(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    query: &HashMap<String, String>,
+) -> std::io::Result<()> {
     let source = query
         .get("source")
         .map(PathBuf::from)
@@ -887,10 +1018,14 @@ fn handle_pending(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap
         Ok(j) => match j.unfinished_plan_id() {
             Some(pid) => {
                 let (total, moved) = j.plan_stats(&pid);
-                respond_json(stream, 200, &serde_json::json!({
-                    "pending": true, "plan_id": pid, "total": total, "moved": moved,
-                    "remaining": total - moved,
-                }))
+                respond_json(
+                    stream,
+                    200,
+                    &serde_json::json!({
+                        "pending": true, "plan_id": pid, "total": total, "moved": moved,
+                        "remaining": total - moved,
+                    }),
+                )
             }
             None => respond_json(stream, 200, &serde_json::json!({"pending": false})),
         },
@@ -898,7 +1033,11 @@ fn handle_pending(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap
     }
 }
 
-fn handle_organize_preview(stream: &mut TcpStream, _state: &Arc<AppState>, body: &[u8]) -> std::io::Result<()> {
+fn handle_organize_preview(
+    stream: &mut TcpStream,
+    _state: &Arc<AppState>,
+    body: &[u8],
+) -> std::io::Result<()> {
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     let Some(source) = json_str(&v, "source").map(PathBuf::from) else {
         return respond_json(stream, 400, &err_json("source is required"));
@@ -916,20 +1055,28 @@ fn handle_organize_preview(stream: &mut TcpStream, _state: &Arc<AppState>, body:
         Ok(p) => p,
         Err(e) => return respond_json(stream, 500, &err_json(&e)),
     };
-    respond_json(stream, 200, &serde_json::json!({
-        "plan_id": plan.plan_id,
-        "shoots": plan.shoots.iter().map(|s| serde_json::json!({
-            "session_id": s.session_id, "rel_dir": s.rel_dir,
-            "started_at": s.started_at, "ended_at": s.ended_at,
-            "raw_count": s.raw_count, "img_count": s.img_count,
-        })).collect::<Vec<_>>(),
-        "items": plan.items.iter().map(|i| serde_json::json!({
-            "src": i.src.to_string_lossy(), "dst": i.dst.to_string_lossy(), "kind": i.kind,
-        })).collect::<Vec<_>>(),
-    }))
+    respond_json(
+        stream,
+        200,
+        &serde_json::json!({
+            "plan_id": plan.plan_id,
+            "shoots": plan.shoots.iter().map(|s| serde_json::json!({
+                "session_id": s.session_id, "rel_dir": s.rel_dir,
+                "started_at": s.started_at, "ended_at": s.ended_at,
+                "raw_count": s.raw_count, "img_count": s.img_count,
+            })).collect::<Vec<_>>(),
+            "items": plan.items.iter().map(|i| serde_json::json!({
+                "src": i.src.to_string_lossy(), "dst": i.dst.to_string_lossy(), "kind": i.kind,
+            })).collect::<Vec<_>>(),
+        }),
+    )
 }
 
-fn handle_assemble(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -> std::io::Result<()> {
+fn handle_assemble(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    body: &[u8],
+) -> std::io::Result<()> {
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     let (Some(source), Some(target)) = (
         json_str(&v, "source").map(PathBuf::from),
@@ -941,7 +1088,10 @@ fn handle_assemble(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -
         return respond_json(stream, 400, &err_json("source not found"));
     }
     let profile = json_str(&v, "profile").unwrap_or("UNIVERSAL").to_string();
-    let convert_missing = v.get("convert_missing").and_then(|x| x.as_bool()).unwrap_or(false);
+    let convert_missing = v
+        .get("convert_missing")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     let deploy = v.get("deploy").and_then(|x| x.as_bool()).unwrap_or(true);
     let gap = v.get("gap_minutes").and_then(|x| x.as_i64()).unwrap_or(90);
     let st = state.clone();
@@ -951,7 +1101,14 @@ fn handle_assemble(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -
             st2.set_progress(done, total, "");
         };
         let result = crate::assemble::assemble(
-            &source, &target, &profile, convert_missing, deploy, gap, Some(&mut prog), Some(control),
+            &source,
+            &target,
+            &profile,
+            convert_missing,
+            deploy,
+            gap,
+            Some(&mut prog),
+            Some(control),
         )?;
         *st2.db_root.lock().unwrap() = target_for_state.clone();
         {
@@ -974,13 +1131,21 @@ fn resolve_db_root(state: &Arc<AppState>, query: &HashMap<String, String>) -> Pa
     state.db_root.lock().unwrap().clone()
 }
 
-fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<String, String>) -> std::io::Result<()> {
+fn handle_search(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    query: &HashMap<String, String>,
+) -> std::io::Result<()> {
     let root = resolve_db_root(state, query);
     let Some(conn_arc) = open_cached_db(state, &root) else {
-        return respond_json(stream, 200, &serde_json::json!({
-            "sessions": [], "cameras": [], "years": [], "db_root": root.to_string_lossy(),
-            "error": "database not found",
-        }));
+        return respond_json(
+            stream,
+            200,
+            &serde_json::json!({
+                "sessions": [], "cameras": [], "years": [], "db_root": root.to_string_lossy(),
+                "error": "database not found",
+            }),
+        );
     };
     let conn_guard = conn_arc.lock().unwrap();
     let conn = &*conn_guard;
@@ -1062,26 +1227,27 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
             Ok(s) => s,
             Err(e) => return respond_json(stream, 500, &err_json(&e.to_string())),
         };
-        let mut collect = |args: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<Vec<serde_json::Value>> {
-            let mut rows = st2.query(args)?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                let sid: String = row.get(0)?;
-                out.push(serde_json::json!({
-                    "session_id": sid,
-                    "short_id": row.get::<_, String>(1)?,
-                    "date_folder": row.get::<_, String>(2)?,
-                    "started_at": row.get::<_, Option<String>>(3)?,
-                    "ended_at": row.get::<_, Option<String>>(4)?,
-                    "photo_count": row.get::<_, i64>(5)?,
-                    "completeness_status": row.get::<_, String>(6)?,
-                    "relative_dir": row.get::<_, String>(7)?,
-                    "camera_model": row.get::<_, Option<String>>(8)?,
-                    "cover_photo_id": row.get::<_, Option<String>>(9)?,
-                }));
-            }
-            Ok(out)
-        };
+        let mut collect =
+            |args: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<Vec<serde_json::Value>> {
+                let mut rows = st2.query(args)?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let sid: String = row.get(0)?;
+                    out.push(serde_json::json!({
+                        "session_id": sid,
+                        "short_id": row.get::<_, String>(1)?,
+                        "date_folder": row.get::<_, String>(2)?,
+                        "started_at": row.get::<_, Option<String>>(3)?,
+                        "ended_at": row.get::<_, Option<String>>(4)?,
+                        "photo_count": row.get::<_, i64>(5)?,
+                        "completeness_status": row.get::<_, String>(6)?,
+                        "relative_dir": row.get::<_, String>(7)?,
+                        "camera_model": row.get::<_, Option<String>>(8)?,
+                        "cover_photo_id": row.get::<_, Option<String>>(9)?,
+                    }));
+                }
+                Ok(out)
+            };
         let like = format!("%{q}%");
         // В2-2 (backlog P2-1): params built dynamically in condition order
         // (camera, year, month, q×3) instead of the old 15-branch cascade.
@@ -1107,18 +1273,27 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
         }
     }
 
-    respond_json(stream, 200, &serde_json::json!({
-        "sessions": sessions,
-        "cameras": cameras,
-        "years": years,
-        "db_root": root.to_string_lossy(),
-    }))
+    respond_json(
+        stream,
+        200,
+        &serde_json::json!({
+            "sessions": sessions,
+            "cameras": cameras,
+            "years": years,
+            "db_root": root.to_string_lossy(),
+        }),
+    )
 }
 
 /// В2-2: one page of a session's photos (single JOINs on MIN(rowid/
 /// derivative_id) instead of per-row correlated subqueries).
 /// GET /api/session/{id}/photos?offset=&limit= (limit clamped 1..=500).
-fn handle_session_photos(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<String, String>, path: &str) -> std::io::Result<()> {
+fn handle_session_photos(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    query: &HashMap<String, String>,
+    path: &str,
+) -> std::io::Result<()> {
     let root = resolve_db_root(state, query);
     let Some(conn_arc) = open_cached_db(state, &root) else {
         return respond_json(stream, 404, &err_json("database not found"));
@@ -1144,7 +1319,11 @@ fn handle_session_photos(stream: &mut TcpStream, state: &Arc<AppState>, query: &
     if exists.unwrap_or(0) == 0 {
         return respond_json(stream, 404, &err_json("session not found"));
     }
-    let offset: i64 = query.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0).max(0);
+    let offset: i64 = query
+        .get("offset")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+        .max(0);
     let limit: i64 = query
         .get("limit")
         .and_then(|v| v.parse().ok())
@@ -1188,13 +1367,17 @@ fn handle_session_photos(stream: &mut TcpStream, state: &Arc<AppState>, query: &
         Ok(r) => r.flatten().collect(),
         Err(e) => return respond_json(stream, 500, &err_json(&e.to_string())),
     };
-    respond_json(stream, 200, &serde_json::json!({
-        "session_id": session_id,
-        "photos": photos,
-        "total": total,
-        "offset": offset,
-        "limit": limit,
-    }))
+    respond_json(
+        stream,
+        200,
+        &serde_json::json!({
+            "session_id": session_id,
+            "photos": photos,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+        }),
+    )
 }
 
 /// Cache key for a thumbnail: derivative identity + size, so a regenerated
@@ -1202,19 +1385,31 @@ fn handle_session_photos(stream: &mut TcpStream, state: &Arc<AppState>, query: &
 fn thumb_key(photo_id: &str, derivative_id: i64, file_size: i64) -> String {
     let clean: String = photo_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     format!("{clean}_{derivative_id}_{file_size}")
 }
 
 fn thumb_cache_path(root: &Path, key: &str) -> PathBuf {
-    root.join(".photon").join("thumbs").join(format!("{key}.jpg"))
+    root.join(".photon")
+        .join("thumbs")
+        .join(format!("{key}.jpg"))
 }
 
 /// В2-1: 420px JPEG thumbnail with disk cache (<db_root>/.photon/thumbs/)
 /// and an in-memory fallback for read-only roots. The archive grid must
 /// never pull full-size derivatives (500 frames ≈ 250 MB before this).
-fn handle_thumb(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<String, String>) -> std::io::Result<()> {
+fn handle_thumb(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    query: &HashMap<String, String>,
+) -> std::io::Result<()> {
     let root = resolve_db_root(state, query);
     let Some(photo_id) = query.get("photo_id") else {
         return respond_json(stream, 400, &err_json("photo_id is required"));
@@ -1297,7 +1492,11 @@ fn handle_thumb(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<S
     respond_full(stream, 200, ctype, &bytes, &cache_headers)
 }
 
-fn handle_image(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<String, String>) -> std::io::Result<()> {
+fn handle_image(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    query: &HashMap<String, String>,
+) -> std::io::Result<()> {
     let root = resolve_db_root(state, query);
     let Some(photo_id) = query.get("photo_id") else {
         return respond_json(stream, 400, &err_json("photo_id is required"));
@@ -1321,7 +1520,10 @@ fn handle_image(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<S
     let file = root.join(&rel);
     match std::fs::read(&file) {
         Ok(bytes) => {
-            let ext = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let ext = file
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
             let ctype = match ext.as_str() {
                 "jpg" | "jpeg" => "image/jpeg",
                 "png" => "image/png",
@@ -1335,7 +1537,11 @@ fn handle_image(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<S
     }
 }
 
-fn handle_open_original(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -> std::io::Result<()> {
+fn handle_open_original(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    body: &[u8],
+) -> std::io::Result<()> {
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     let Some(photo_id) = json_str(&v, "photo_id").map(|s| s.to_string()) else {
         return respond_json(stream, 400, &err_json("photo_id is required"));
@@ -1366,10 +1572,18 @@ fn handle_open_original(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u
         let path = Path::new(mount).join(rel);
         if path.exists() {
             open_path_in_explorer(&path);
-            return respond_json(stream, 200, &serde_json::json!({"ok": true, "path": path.to_string_lossy()}));
+            return respond_json(
+                stream,
+                200,
+                &serde_json::json!({"ok": true, "path": path.to_string_lossy()}),
+            );
         }
     }
-    respond_json(stream, 404, &err_json("original not available (volume offline or file missing)"))
+    respond_json(
+        stream,
+        404,
+        &err_json("original not available (volume offline or file missing)"),
+    )
 }
 
 fn open_path_in_explorer(path: &Path) {
@@ -1391,7 +1605,11 @@ mod tests {
 
     fn http_get(port: u16, path: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
         let mut resp = String::new();
         stream.read_to_string(&mut resp).unwrap();
         let code: u16 = resp
@@ -1429,12 +1647,23 @@ mod tests {
 
     fn http_get_bytes(port: u16, path: &str) -> (u16, String, Vec<u8>) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
         let mut resp = Vec::new();
         stream.read_to_end(&mut resp).unwrap();
-        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").expect("header end");
+        let split = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header end");
         let head = String::from_utf8_lossy(&resp[..split]).to_string();
-        let code: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let code: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         (code, head, resp[split + 4..].to_vec())
     }
 
@@ -1454,7 +1683,8 @@ mod tests {
         });
         let mut cur = std::io::Cursor::new(Vec::new());
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 90);
-        enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+        enc.encode_image(&image::DynamicImage::ImageRgb8(img))
+            .unwrap();
         let jpeg = cur.into_inner();
         std::fs::write(deriv_dir.join("x.jpg"), &jpeg).unwrap();
         {
@@ -1478,7 +1708,10 @@ mod tests {
 
         let (code, head, body) = http_get_bytes(port, "/api/thumb?photo_id=PHO_TEST");
         assert_eq!(code, 200, "{head}");
-        assert!(head.to_lowercase().contains("content-type: image/jpeg"), "{head}");
+        assert!(
+            head.to_lowercase().contains("content-type: image/jpeg"),
+            "{head}"
+        );
         assert!(head.contains("ETag:"), "{head}");
         assert_eq!(
             crate::convert::jpeg_dimensions(&body),
@@ -1547,10 +1780,14 @@ mod tests {
 
         let (code, resp) = http_get(port, "/api/search");
         assert_eq!(code, 200);
-        let body: serde_json::Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
         let sessions = body["sessions"].as_array().expect("sessions");
         assert_eq!(sessions.len(), 1, "{body}");
-        assert!(sessions[0].get("photos").is_none(), "search must not embed photos: {body}");
+        assert!(
+            sessions[0].get("photos").is_none(),
+            "search must not embed photos: {body}"
+        );
         assert_eq!(sessions[0]["cover_photo_id"], "PHO_1");
 
         // Filter combination through the dynamic-params path.
@@ -1564,13 +1801,15 @@ mod tests {
         // Pagination: limit=2 then offset=2.
         let (code, resp) = http_get(port, "/api/session/SHOOT_X/photos?offset=0&limit=2");
         assert_eq!(code, 200);
-        let body: serde_json::Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
         assert_eq!(body["total"], 3, "{body}");
         assert_eq!(body["photos"].as_array().unwrap().len(), 2, "{body}");
         assert_eq!(body["photos"][0]["filename"], "DSC1.ARW", "{body}");
         let (code, resp) = http_get(port, "/api/session/SHOOT_X/photos?offset=2&limit=2");
         assert_eq!(code, 200);
-        let body: serde_json::Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
         assert_eq!(body["photos"].as_array().unwrap().len(), 1, "{body}");
         assert_eq!(body["photos"][0]["photo_id"], "PHO_3", "{body}");
 
@@ -1599,7 +1838,11 @@ mod tests {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         for i in 0..200 {
-            write!(stream, "GET /api/job/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            write!(
+                stream,
+                "GET /api/job/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            .unwrap();
             stream.flush().unwrap();
             let mut status_line = String::new();
             reader.read_line(&mut status_line).unwrap();
@@ -1610,8 +1853,8 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let lower = line.to_lowercase();
-                if lower.starts_with("content-length:") {
-                    content_len = lower["content-length:".len()..].trim().parse().unwrap();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap();
                 } else if lower.starts_with("connection:") {
                     conn_hdr = lower.trim().to_string();
                 }
@@ -1620,7 +1863,10 @@ mod tests {
                 }
             }
             if i == 0 {
-                assert!(conn_hdr.contains("keep-alive"), "first response: {conn_hdr}");
+                assert!(
+                    conn_hdr.contains("keep-alive"),
+                    "first response: {conn_hdr}"
+                );
             }
             let mut body = vec![0u8; content_len];
             reader.read_exact(&mut body).unwrap();
@@ -1649,9 +1895,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let state = Arc::new(AppState::new(dir.clone()));
         let st = state.clone();
-        let started = start_job(st, "panic-probe", move |_st, _ctrl| -> Result<serde_json::Value, String> {
-            panic!("boom");
-        });
+        let started = start_job(
+            st,
+            "panic-probe",
+            move |_st, _ctrl| -> Result<serde_json::Value, String> {
+                panic!("boom");
+            },
+        );
         assert!(started.is_ok(), "job must start: {started:?}");
 
         let mut snap = state.snapshot();
@@ -1672,7 +1922,10 @@ mod tests {
             "error message must be present: {snap}"
         );
         // The server state stays usable after the panic.
-        assert_eq!(state.snapshot().get("status").and_then(|s| s.as_str()), Some("error"));
+        assert_eq!(
+            state.snapshot().get("status").and_then(|s| s.as_str()),
+            Some("error")
+        );
         // В1-8: phase timing is always reported (falls back to total elapsed).
         assert!(state.snapshot().get("phase_elapsed_sec").is_some());
         let _ = std::fs::remove_dir_all(&dir);

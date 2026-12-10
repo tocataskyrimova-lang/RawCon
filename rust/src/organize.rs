@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::identity::blake_hex_short;
-use crate::journal::{WorkJournal, work_journal_path};
-use crate::scanner::{Kind, LightFile, ScanOptions, scan_light_with};
-use crate::sessions::{AssocCand, associate, cluster_sorted};
 use crate::datetime;
+use crate::identity::blake_hex_short;
+use crate::journal::{work_journal_path, WorkJournal};
+use crate::scanner::{scan_light_with, Kind, LightFile, ScanOptions};
+use crate::sessions::{associate, cluster_sorted, AssocCand};
 
 #[derive(Clone, Debug)]
 pub struct OrganizeItem {
@@ -44,7 +44,12 @@ pub struct Organizer {
 
 fn converted_for(src: &Path) -> Option<PathBuf> {
     let mut dirs = vec![src.parent()?.join("Img")];
-    if src.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy() == "Оригиналы").unwrap_or(false) {
+    if src
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy() == "Оригиналы")
+        .unwrap_or(false)
+    {
         if let Some(parent) = src.parent().and_then(|p| p.parent()) {
             dirs.push(parent.join("Img"));
         }
@@ -54,7 +59,13 @@ fn converted_for(src: &Path) -> Option<PathBuf> {
             continue;
         }
         for ext in [".jxl", ".jpg", ".jpeg", ".avif", ".tif", ".tiff", ".png"] {
-            let cand = d.join(format!("{}{}", src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), ext));
+            let cand = d.join(format!(
+                "{}{}",
+                src.file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                ext
+            ));
             if cand.exists() && cand.canonicalize().ok() != src.canonicalize().ok() {
                 return Some(cand);
             }
@@ -66,14 +77,26 @@ fn converted_for(src: &Path) -> Option<PathBuf> {
 fn allocate_shoot_id(first_cand: &LightFile, taken: &mut HashSet<String>) -> String {
     let ct = first_cand.capture_time.clone().unwrap_or_default();
     let yyyymmdd: String = ct.chars().take(10).filter(|c| *c != '-').collect();
-    let yyyymmdd = if yyyymmdd.len() == 8 { yyyymmdd } else { "00000000".into() };
+    let yyyymmdd = if yyyymmdd.len() == 8 {
+        yyyymmdd
+    } else {
+        "00000000".into()
+    };
     let hhmm_full: String = ct.chars().skip(11).take(5).filter(|c| *c != ':').collect();
-    let hhmm = if hhmm_full.len() == 4 { hhmm_full } else { "0000".into() };
+    let hhmm = if hhmm_full.len() == 4 {
+        hhmm_full
+    } else {
+        "0000".into()
+    };
     let seed = format!(
         "{}|{}|{}",
         first_cand.camera_model.clone().unwrap_or_default(),
         ct,
-        first_cand.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+        first_cand
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
     );
     let hex4 = blake_hex_short(seed.as_bytes(), 4);
     let base = format!("SHOOT_{yyyymmdd}_{hhmm}_{hex4}");
@@ -112,7 +135,10 @@ fn existing_shoot_ids(target_root: &Path, journal: &WorkJournal) -> HashSet<Stri
             for row in rows {
                 if let Some(pos) = row.dst_path.find("SHOOT_") {
                     let rest = &row.dst_path[pos..];
-                    let sid: String = rest.chars().take_while(|c| *c != '\\' && *c != '/').collect();
+                    let sid: String = rest
+                        .chars()
+                        .take_while(|c| *c != '\\' && *c != '/')
+                        .collect();
                     taken.insert(sid);
                 }
             }
@@ -128,14 +154,25 @@ impl Organizer {
         gap_minutes: i64,
     ) -> Result<Self, String> {
         let source_root = crate::scanner::strip_verbatim(
-            &source_root.canonicalize().unwrap_or_else(|_| source_root.to_path_buf()),
+            &source_root
+                .canonicalize()
+                .unwrap_or_else(|_| source_root.to_path_buf()),
         );
         let target_root = target_root
-            .map(|p| crate::scanner::strip_verbatim(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf())))
+            .map(|p| {
+                crate::scanner::strip_verbatim(
+                    &p.canonicalize().unwrap_or_else(|_| p.to_path_buf()),
+                )
+            })
             .unwrap_or_else(|| source_root.clone());
         let journal = WorkJournal::open(&work_journal_path(&source_root))
             .map_err(|e| format!("cannot open work journal: {e}"))?;
-        Ok(Self { source_root, target_root, gap_minutes, journal })
+        Ok(Self {
+            source_root,
+            target_root,
+            gap_minutes,
+            journal,
+        })
     }
 
     pub fn build_plan(&self, plan_id: Option<String>) -> Result<OrganizePlan, String> {
@@ -167,11 +204,19 @@ impl Organizer {
             .iter()
             .map(|f| AssocCand {
                 photo_id: f.photo_id.clone(),
-                filename: f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                filename: f
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
                 capture_time: f.capture_time.clone(),
                 camera_model: f.camera_model.clone(),
                 frame_number: f.frame_number,
-                classification: if f.kind == Kind::Raw { "CAMERA_RAW".into() } else { "CAMERA_JPEG".into() },
+                classification: if f.kind == Kind::Raw {
+                    "CAMERA_RAW".into()
+                } else {
+                    "CAMERA_JPEG".into()
+                },
                 ext: f.ext.clone(),
                 paired_raw_photo_id: None,
             })
@@ -181,8 +226,11 @@ impl Organizer {
         for a in &assocs {
             paired_raw_by_jpeg.insert(a.jpeg_photo_id.clone(), a.raw_photo_id.clone());
         }
-        let by_pid: std::collections::HashMap<String, usize> =
-            files.iter().enumerate().map(|(i, f)| (f.photo_id.clone(), i)).collect();
+        let by_pid: std::collections::HashMap<String, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.photo_id.clone(), i))
+            .collect();
 
         // Frame units: RAW + paired JPGs, or lone JPG.
         struct Unit {
@@ -227,8 +275,14 @@ impl Organizer {
         // Sort units by (time, key), cluster dated, undated separate.
         let mut order: Vec<usize> = (0..units.len()).collect();
         order.sort_by(|&a, &b| {
-            (units[a].time.as_deref().unwrap_or("9999-99-99 99:99:99"), units[a].sort_key.as_str())
-                .cmp(&(units[b].time.as_deref().unwrap_or("9999-99-99 99:99:99"), units[b].sort_key.as_str()))
+            (
+                units[a].time.as_deref().unwrap_or("9999-99-99 99:99:99"),
+                units[a].sort_key.as_str(),
+            )
+                .cmp(&(
+                    units[b].time.as_deref().unwrap_or("9999-99-99 99:99:99"),
+                    units[b].sort_key.as_str(),
+                ))
         });
         let times: Vec<Option<String>> = units.iter().map(|u| u.time.clone()).collect();
         let dated_order: Vec<usize> = order
@@ -255,9 +309,13 @@ impl Organizer {
             while used.contains(&cand) {
                 cand = dst.with_file_name(format!(
                     "{}_{}{}",
-                    dst.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                    dst.file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default(),
                     n,
-                    dst.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default()
+                    dst.extension()
+                        .map(|e| format!(".{}", e.to_string_lossy()))
+                        .unwrap_or_default()
                 ));
                 n += 1;
             }
@@ -279,8 +337,20 @@ impl Organizer {
                 members.extend(units[ui].jpgs.iter().copied());
             }
             members.sort_by(|&a, &b| {
-                (files[a].capture_time.as_deref().unwrap_or("9999-99-99 99:99:99"), files[a].identity_key.as_str())
-                    .cmp(&(files[b].capture_time.as_deref().unwrap_or("9999-99-99 99:99:99"), files[b].identity_key.as_str()))
+                (
+                    files[a]
+                        .capture_time
+                        .as_deref()
+                        .unwrap_or("9999-99-99 99:99:99"),
+                    files[a].identity_key.as_str(),
+                )
+                    .cmp(&(
+                        files[b]
+                            .capture_time
+                            .as_deref()
+                            .unwrap_or("9999-99-99 99:99:99"),
+                        files[b].identity_key.as_str(),
+                    ))
             });
             let first = &files[members[0]];
             let sid = allocate_shoot_id(first, &mut taken);
@@ -307,16 +377,39 @@ impl Organizer {
                 let unit = &units[ui];
                 if let Some(ri) = unit.raw {
                     let raw = &files[ri];
-                    let dst = unique_dst(base.join("Оригиналы").join(&raw.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
+                    let dst = unique_dst(
+                        base.join("Оригиналы").join(
+                            raw.path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default(),
+                        ),
+                        &mut used_dst,
+                    );
                     if raw.path.canonicalize().ok() != dst.canonicalize().ok() {
-                        items.push(OrganizeItem { src: raw.path.clone(), dst, kind: "raw".into() });
+                        items.push(OrganizeItem {
+                            src: raw.path.clone(),
+                            dst,
+                            kind: "raw".into(),
+                        });
                         shoot_raw += 1;
                     }
                     if let Some(conv) = converted_for(&raw.path) {
                         if used_conv.insert(conv.clone()) {
-                            let dst_img = unique_dst(base.join("Img").join(conv.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
+                            let dst_img = unique_dst(
+                                base.join("Img").join(
+                                    conv.file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default(),
+                                ),
+                                &mut used_dst,
+                            );
                             if conv.canonicalize().ok() != dst_img.canonicalize().ok() {
-                                items.push(OrganizeItem { src: conv, dst: dst_img, kind: "img".into() });
+                                items.push(OrganizeItem {
+                                    src: conv,
+                                    dst: dst_img,
+                                    kind: "img".into(),
+                                });
                                 shoot_img += 1;
                             }
                         }
@@ -324,18 +417,41 @@ impl Organizer {
                 }
                 for &ji in &unit.jpgs {
                     let jpg = &files[ji];
-                    let dst = unique_dst(base.join("Img").join(jpg.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
+                    let dst = unique_dst(
+                        base.join("Img").join(
+                            jpg.path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default(),
+                        ),
+                        &mut used_dst,
+                    );
                     if jpg.path.canonicalize().ok() != dst.canonicalize().ok() {
-                        items.push(OrganizeItem { src: jpg.path.clone(), dst, kind: "jpg".into() });
+                        items.push(OrganizeItem {
+                            src: jpg.path.clone(),
+                            dst,
+                            kind: "jpg".into(),
+                        });
                         shoot_img += 1;
                     }
                     if let Some(conv) = converted_for(&jpg.path) {
                         if conv.canonicalize().ok() != jpg.path.canonicalize().ok()
                             && used_conv.insert(conv.clone())
                         {
-                            let dst_img = unique_dst(base.join("Img").join(conv.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), &mut used_dst);
+                            let dst_img = unique_dst(
+                                base.join("Img").join(
+                                    conv.file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default(),
+                                ),
+                                &mut used_dst,
+                            );
                             if conv.canonicalize().ok() != dst_img.canonicalize().ok() {
-                                items.push(OrganizeItem { src: conv, dst: dst_img, kind: "img".into() });
+                                items.push(OrganizeItem {
+                                    src: conv,
+                                    dst: dst_img,
+                                    kind: "img".into(),
+                                });
                                 shoot_img += 1;
                             }
                         }
@@ -351,14 +467,24 @@ impl Organizer {
         let plan_id = plan_id.unwrap_or_else(WorkJournal::new_plan_id);
         let rows: Vec<(String, String, String)> = items
             .iter()
-            .map(|i| (i.src.to_string_lossy().to_string(), i.dst.to_string_lossy().to_string(), i.kind.clone()))
+            .map(|i| {
+                (
+                    i.src.to_string_lossy().to_string(),
+                    i.dst.to_string_lossy().to_string(),
+                    i.kind.clone(),
+                )
+            })
             .collect();
         if persist {
             self.journal
                 .create_move_plan(&plan_id, &rows)
                 .map_err(|e| format!("cannot persist move plan: {e}"))?;
         }
-        Ok(OrganizePlan { plan_id, items, shoots })
+        Ok(OrganizePlan {
+            plan_id,
+            items,
+            shoots,
+        })
     }
 
     pub fn execute_plan(&self, plan_id: Option<&str>, limit: Option<usize>) -> serde_json::Value {
@@ -371,7 +497,9 @@ impl Organizer {
         limit: Option<usize>,
         control: Option<crate::job::JobControl>,
     ) -> serde_json::Value {
-        let pid = plan_id.map(|s| s.to_string()).or_else(|| self.journal.unfinished_plan_id());
+        let pid = plan_id
+            .map(|s| s.to_string())
+            .or_else(|| self.journal.unfinished_plan_id());
         let Some(pid) = pid else {
             return serde_json::json!({"plan_id": null, "moved": 0, "already_moved": 0, "errors": 0, "pending_remaining": 0});
         };
@@ -390,8 +518,10 @@ impl Organizer {
         }
         let (total, already_done) = self.journal.plan_stats(&pid);
         if let Some(c) = &control {
-            c.total.store(total as usize, std::sync::atomic::Ordering::Relaxed);
-            c.done.store(already_done as usize, std::sync::atomic::Ordering::Relaxed);
+            c.total
+                .store(total as usize, std::sync::atomic::Ordering::Relaxed);
+            c.done
+                .store(already_done as usize, std::sync::atomic::Ordering::Relaxed);
         }
         let (mut moved, mut already, mut errors) = (0usize, 0usize, 0usize);
         for row in &rows {
@@ -419,19 +549,25 @@ impl Organizer {
                 } else {
                     errors += 1;
                 }
-                if let Some(c) = &control { c.bump_done(); }
+                if let Some(c) = &control {
+                    c.bump_done();
+                }
                 continue;
             }
             if src.canonicalize().ok() == dst.canonicalize().ok() {
                 let _ = self.journal.mark_moved(&pid, row.seq);
                 already += 1;
-                if let Some(c) = &control { c.bump_done(); }
+                if let Some(c) = &control {
+                    c.bump_done();
+                }
                 continue;
             }
             if let Some(parent) = dst.parent() {
-                if let Err(_) = std::fs::create_dir_all(parent) {
+                if std::fs::create_dir_all(parent).is_err() {
                     errors += 1;
-                if let Some(c) = &control { c.bump_done(); }
+                    if let Some(c) = &control {
+                        c.bump_done();
+                    }
                     continue;
                 }
             }
@@ -443,7 +579,9 @@ impl Organizer {
                 }
                 Err(_) => errors += 1,
             }
-                if let Some(c) = &control { c.bump_done(); }
+            if let Some(c) = &control {
+                c.bump_done();
+            }
         }
         let remaining = self.journal.plan_stats(&pid).1;
         let pending_remaining = self.journal.plan_stats(&pid).0 - remaining;
@@ -497,12 +635,20 @@ mod tests {
             std::fs::create_dir_all(p).unwrap();
         }
         let img = image::RgbImage::from_fn(480, 320, |x, y| {
-            let h = (x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263))) ^ 0x9E3779B9;
-            image::Rgb([((h >> 16) & 0xFF) as u8, ((h >> 8) & 0xFF) as u8, (h & 0xFF) as u8])
+            let h = (x
+                .wrapping_mul(374761393)
+                .wrapping_add(y.wrapping_mul(668265263)))
+                ^ 0x9E3779B9;
+            image::Rgb([
+                ((h >> 16) & 0xFF) as u8,
+                ((h >> 8) & 0xFF) as u8,
+                (h & 0xFF) as u8,
+            ])
         });
         let mut cur = Cursor::new(Vec::new());
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 90);
-        enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+        enc.encode_image(&image::DynamicImage::ImageRgb8(img))
+            .unwrap();
         let meta = crate::exif::Meta {
             make: Some("Canon".into()),
             model: Some("EOS R5".into()),
@@ -525,17 +671,36 @@ mod tests {
 
         let org = Organizer::new(&src, None, 90).expect("organizer");
         let plan = org.build_plan_persist(None, false).expect("plan");
-        assert_eq!(plan.shoots.len(), 2, "two days -> two shoots: {:?}", plan.shoots);
+        assert_eq!(
+            plan.shoots.len(),
+            2,
+            "two days -> two shoots: {:?}",
+            plan.shoots
+        );
         let raw_sum: usize = plan.shoots.iter().map(|s| s.raw_count).sum();
         let img_sum: usize = plan.shoots.iter().map(|s| s.img_count).sum();
-        assert_eq!(raw_sum, plan.items.iter().filter(|i| i.kind == "raw").count());
+        assert_eq!(
+            raw_sum,
+            plan.items.iter().filter(|i| i.kind == "raw").count()
+        );
         assert_eq!(
             img_sum,
-            plan.items.iter().filter(|i| i.kind == "img" || i.kind == "jpg").count()
+            plan.items
+                .iter()
+                .filter(|i| i.kind == "img" || i.kind == "jpg")
+                .count()
         );
         // Jan shoot owns the two Jan frames, Feb shoot the single Feb frame.
-        let jan = plan.shoots.iter().find(|s| s.rel_dir.contains("2026-01-15")).expect("jan shoot");
-        let feb = plan.shoots.iter().find(|s| s.rel_dir.contains("2026-02-20")).expect("feb shoot");
+        let jan = plan
+            .shoots
+            .iter()
+            .find(|s| s.rel_dir.contains("2026-01-15"))
+            .expect("jan shoot");
+        let feb = plan
+            .shoots
+            .iter()
+            .find(|s| s.rel_dir.contains("2026-02-20"))
+            .expect("feb shoot");
         assert_eq!(jan.img_count, 2, "{jan:?}");
         assert_eq!(feb.img_count, 1, "{feb:?}");
         let _ = std::fs::remove_dir_all(&base);

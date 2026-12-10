@@ -55,8 +55,10 @@ fn is_raw(c: &AssocCand) -> bool {
 }
 
 fn is_jpeg(c: &AssocCand) -> bool {
-    matches!(c.classification.as_str(), "CAMERA_JPEG" | "DEVELOPED_PHOTO" | "SESSION_MEMBER")
-        || [".jpg", ".jpeg", ".tif", ".tiff"].contains(&c.ext.to_lowercase().as_str())
+    matches!(
+        c.classification.as_str(),
+        "CAMERA_JPEG" | "DEVELOPED_PHOTO" | "SESSION_MEMBER"
+    ) || [".jpg", ".jpeg", ".tif", ".tiff"].contains(&c.ext.to_lowercase().as_str())
 }
 
 fn stem(name: &str) -> String {
@@ -73,8 +75,12 @@ pub fn score_pair(raw: &AssocCand, jpg: &AssocCand) -> (f32, Vec<String>) {
         conf += 0.5;
         reasons.push("matching_stem".to_string());
     } else {
-        let j_num = jpg.frame_number.or_else(|| extract_frame_number(&jpg.filename));
-        let r_num = raw.frame_number.or_else(|| extract_frame_number(&raw.filename));
+        let j_num = jpg
+            .frame_number
+            .or_else(|| extract_frame_number(&jpg.filename));
+        let r_num = raw
+            .frame_number
+            .or_else(|| extract_frame_number(&raw.filename));
         if let (Some(j), Some(r)) = (j_num, r_num) {
             if j == r {
                 conf += 0.4;
@@ -92,11 +98,8 @@ pub fn score_pair(raw: &AssocCand, jpg: &AssocCand) -> (f32, Vec<String>) {
     }
     let rm = raw.camera_model.clone().unwrap_or_default();
     let jm = jpg.camera_model.clone().unwrap_or_default();
-    let compatible = rm.is_empty()
-        || jm.is_empty()
-        || rm == jm
-        || rm.starts_with(&jm)
-        || jm.starts_with(&rm);
+    let compatible =
+        rm.is_empty() || jm.is_empty() || rm == jm || rm.starts_with(&jm) || jm.starts_with(&rm);
     if compatible {
         conf += 0.1;
         reasons.push("compatible_camera".to_string());
@@ -105,8 +108,18 @@ pub fn score_pair(raw: &AssocCand, jpg: &AssocCand) -> (f32, Vec<String>) {
 }
 
 pub fn associate(cands: &mut [AssocCand], threshold: f32) -> Vec<Assoc> {
-    let raw_idx: Vec<usize> = cands.iter().enumerate().filter(|(_, c)| is_raw(c)).map(|(i, _)| i).collect();
-    let jpg_idx: Vec<usize> = cands.iter().enumerate().filter(|(_, c)| is_jpeg(c)).map(|(i, _)| i).collect();
+    let raw_idx: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| is_raw(c))
+        .map(|(i, _)| i)
+        .collect();
+    let jpg_idx: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| is_jpeg(c))
+        .map(|(i, _)| i)
+        .collect();
     let mut out = Vec::new();
     for &ji in &jpg_idx {
         let mut scored: Vec<(f32, usize, Vec<String>)> = Vec::new();
@@ -169,7 +182,11 @@ mod tests {
         let jpg = cand("PHO_J", "DSC0001.jpg", "CAMERA_JPEG");
         let (conf, _) = score_pair(&raw, &jpg);
         assert!((conf - 1.0).abs() < 1e-6);
-        let mut v = vec![raw.clone(), cand("PHO_R2", "DSC0001.ARW", "CAMERA_RAW"), jpg];
+        let mut v = vec![
+            raw.clone(),
+            cand("PHO_R2", "DSC0001.ARW", "CAMERA_RAW"),
+            jpg,
+        ];
         let a = associate(&mut v, 0.8);
         assert!(a.is_empty(), "tie must be skipped");
         let mut v2 = vec![raw, cand("PHO_J2", "DSC0001.jpg", "CAMERA_JPEG")];

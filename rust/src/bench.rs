@@ -14,19 +14,25 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::convert::{ConvertTimings, spec_for};
+use crate::convert::{spec_for, ConvertTimings};
 use crate::exif;
 use crate::journal::WorkJournal;
-use crate::scanner::{ScanOptions, ScanTimings, scan_light_with};
+use crate::scanner::{scan_light_with, ScanOptions, ScanTimings};
 
 fn ms(ns: u64) -> f64 {
     ns as f64 / 1_000_000.0
 }
 
 /// Timed two-phase scan of a directory.
-pub fn bench_scan(source: &Path, gap_minutes: i64, scan_threads: Option<usize>) -> serde_json::Value {
+pub fn bench_scan(
+    source: &Path,
+    gap_minutes: i64,
+    scan_threads: Option<usize>,
+) -> serde_json::Value {
     let root = crate::scanner::strip_verbatim(
-        &source.canonicalize().unwrap_or_else(|_| source.to_path_buf()),
+        &source
+            .canonicalize()
+            .unwrap_or_else(|_| source.to_path_buf()),
     );
     let timings = ScanTimings::default();
     let t0 = Instant::now();
@@ -79,7 +85,9 @@ pub fn bench_convert(
     verify_deep: bool,
 ) -> serde_json::Value {
     let root = crate::scanner::strip_verbatim(
-        &source.canonicalize().unwrap_or_else(|_| source.to_path_buf()),
+        &source
+            .canonicalize()
+            .unwrap_or_else(|_| source.to_path_buf()),
     );
     let spec = match spec_for(profile_id, quality, long_edge) {
         Ok(s) => s,
@@ -176,7 +184,11 @@ pub fn bench_gen(out: &Path, files: usize, dirs: usize) -> serde_json::Value {
     // only the file writes are repeated.
     let img = image::RgbImage::from_fn(480, 320, |x, y| {
         let h = (x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263)) ^ rnd();
-        image::Rgb([((h >> 16) & 0xFF) as u8, ((h >> 8) & 0xFF) as u8, (h & 0xFF) as u8])
+        image::Rgb([
+            ((h >> 16) & 0xFF) as u8,
+            ((h >> 8) & 0xFF) as u8,
+            (h & 0xFF) as u8,
+        ])
     });
     let mut cur = Cursor::new(Vec::new());
     {

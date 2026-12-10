@@ -35,7 +35,7 @@ pub fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
 }
 
 impl DateTime {
-    pub fn to_epoch_seconds(&self) -> i64 {
+    pub fn to_epoch_seconds(self) -> i64 {
         days_from_civil(self.year, self.month, self.day) * 86400
             + self.hour as i64 * 3600
             + self.min as i64 * 60
@@ -76,7 +76,7 @@ pub fn normalize_exif_dt(s: &str) -> Option<String> {
     if t.len() < 19 {
         return None;
     }
-    let date = t[..10].replace(':', "-").replace('/', "-");
+    let date = t[..10].replace([':', '/'], "-");
     let merged = format!("{} {}", date, &t[11..19]);
     parse_dt(&merged).map(|d| d.format())
 }

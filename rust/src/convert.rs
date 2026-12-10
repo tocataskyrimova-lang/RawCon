@@ -27,7 +27,11 @@ pub struct Profile {
     pub note: &'static str,
 }
 
-pub fn spec_for(profile_id: &str, quality: Option<u8>, long_edge: Option<u32>) -> Result<Profile, String> {
+pub fn spec_for(
+    profile_id: &str,
+    quality: Option<u8>,
+    long_edge: Option<u32>,
+) -> Result<Profile, String> {
     let base = match profile_id {
         "UNIVERSAL" => Profile { id: "UNIVERSAL".into(), ext: "jpg", quality: 85, long_edge: Some(2560), note: "" },
         "QUALITY" => Profile { id: "QUALITY".into(), ext: "jpg", quality: 90, long_edge: Some(2560), note: "" },
@@ -48,7 +52,11 @@ pub fn spec_for(profile_id: &str, quality: Option<u8>, long_edge: Option<u32>) -
     };
     Ok(Profile {
         quality: quality.unwrap_or(base.quality),
-        long_edge: if long_edge.is_some() { long_edge } else { base.long_edge },
+        long_edge: if long_edge.is_some() {
+            long_edge
+        } else {
+            base.long_edge
+        },
         ..base
     })
 }
@@ -115,7 +123,18 @@ pub fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         let is_sof = matches!(
             marker,
-            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
         );
         if is_sof {
             // payload: precision(1) height(2) width(2) ...
@@ -198,7 +217,11 @@ static EXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 fn thread_tag() -> String {
     let id = format!("{:?}", std::thread::current().id());
     let digits: String = id.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() { "0".to_string() } else { digits }
+    if digits.is_empty() {
+        "0".to_string()
+    } else {
+        digits
+    }
 }
 
 /// Unique temp path for one external-decoder invocation.
@@ -320,7 +343,17 @@ pub fn convert_files(
     journal: &WorkJournal,
     progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Result<ConvertStats, String> {
-    convert_files_ctrl(source_root, files, profile, journal, progress, None, false, None, false)
+    convert_files_ctrl(
+        source_root,
+        files,
+        profile,
+        journal,
+        progress,
+        None,
+        false,
+        None,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -329,7 +362,7 @@ pub fn convert_files_ctrl(
     files: &[PathBuf],
     profile: &Profile,
     journal: &WorkJournal,
-    mut progress: Option<&mut dyn FnMut(usize, usize)>,
+    progress: Option<&mut dyn FnMut(usize, usize)>,
     control: Option<JobControl>,
     use_external_decoder: bool,
     // Optional per-stage timing collector (benchmark runs).
@@ -346,14 +379,18 @@ pub fn convert_files_ctrl(
         None
     };
     let source_root_owned = crate::scanner::strip_verbatim(
-        &source_root.canonicalize().unwrap_or_else(|_| source_root.to_path_buf()),
+        &source_root
+            .canonicalize()
+            .unwrap_or_else(|_| source_root.to_path_buf()),
     );
     let source_root: &Path = &source_root_owned;
     let t0 = Instant::now();
     let sig = profile_sig(profile);
-    let mut stats = ConvertStats::default();
-    stats.external_decoder_used = external.is_some();
-    stats.profile_note = profile.note.to_string();
+    let mut stats = ConvertStats {
+        external_decoder_used: external.is_some(),
+        profile_note: profile.note.to_string(),
+        ..Default::default()
+    };
     let total = files.len();
     if let Some(c) = &control {
         c.total.store(total, Ordering::Relaxed);
@@ -434,7 +471,13 @@ pub fn convert_files_ctrl(
             done_pre += 1;
             continue;
         }
-        tasks.push(Task { src: src.clone(), rel, size, mtime_ns, out_path });
+        tasks.push(Task {
+            src: src.clone(),
+            rel,
+            size,
+            mtime_ns,
+            out_path,
+        });
     }
 
     // Seed live Web-UI counters from the journal pre-check so a resumed job's
@@ -472,10 +515,11 @@ pub fn convert_files_ctrl(
     // in batches of 64 or every 250 ms — including while workers are
     // paused — and once more when all senders drop (job end/stop), so a
     // stopped job never loses marks for files already renamed into place.
-    let (journal_tx, journal_rx) = std::sync::mpsc::sync_channel::<crate::journal::ConversionMark>(4096);
-    let writer_journal = journal.reopen().map_err(|e| {
-        format!("cannot reopen work journal for parallel conversion: {e}")
-    })?;
+    let (journal_tx, journal_rx) =
+        std::sync::mpsc::sync_channel::<crate::journal::ConversionMark>(4096);
+    let writer_journal = journal
+        .reopen()
+        .map_err(|e| format!("cannot reopen work journal for parallel conversion: {e}"))?;
     let journal_writer = std::thread::spawn(move || {
         use std::sync::mpsc::RecvTimeoutError;
         let mut buf: Vec<crate::journal::ConversionMark> = Vec::new();
@@ -505,8 +549,7 @@ pub fn convert_files_ctrl(
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .min(8)
-        .max(1);
+        .clamp(1, 8);
 
     std::thread::scope(|scope| {
         for _wid in 0..workers {
@@ -515,8 +558,6 @@ pub fn convert_files_ctrl(
             let next_idx = next_idx.clone();
             let control = control.clone();
             let external = external.clone();
-            let timings = timings;
-            let verify_deep = verify_deep;
             let sig_ref = &sig;
             let tasks_ref = &tasks;
             scope.spawn(move || loop {
@@ -571,8 +612,10 @@ pub fn convert_files_ctrl(
                     ));
                     let mut cursor = Cursor::new(Vec::<u8>::new());
                     {
-                        let mut enc =
-                            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, profile.quality);
+                        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                            &mut cursor,
+                            profile.quality,
+                        );
                         if let Err(e) = enc.encode_image(&img) {
                             return Err(e.to_string());
                         }
@@ -600,7 +643,8 @@ pub fn convert_files_ctrl(
                             ));
                         }
                         if verify_deep {
-                            let v = image::load_from_memory(&jpeg_bytes).map_err(|e| e.to_string())?;
+                            let v =
+                                image::load_from_memory(&jpeg_bytes).map_err(|e| e.to_string())?;
                             let _ = v.dimensions();
                         }
                         Ok(on_disk)
@@ -613,7 +657,9 @@ pub fn convert_files_ctrl(
                                 .out_path
                                 .strip_prefix(source_root)
                                 .map(|r| r.to_string_lossy().replace('\\', "/"))
-                                .unwrap_or_else(|_| task.out_path.to_string_lossy().replace('\\', "/"));
+                                .unwrap_or_else(|_| {
+                                    task.out_path.to_string_lossy().replace('\\', "/")
+                                });
                             let _ = journal_tx.send(crate::journal::ConversionMark {
                                 relative_path: task.rel.clone(),
                                 size: task.size,
@@ -644,18 +690,20 @@ pub fn convert_files_ctrl(
                             (t_verified - t_written).as_nanos() as u64,
                             Ordering::Relaxed,
                         );
-                        tm.journal_ns.fetch_add(
-                            (t_end - t_verified).as_nanos() as u64,
-                            Ordering::Relaxed,
-                        );
+                        tm.journal_ns
+                            .fetch_add((t_end - t_verified).as_nanos() as u64, Ordering::Relaxed);
                     }
                     out
                 })();
                 match result {
                     Ok((out_size, low_res)) => {
                         counters.converted.fetch_add(1, Ordering::Relaxed);
-                        counters.bytes_in.fetch_add(task.size as usize, Ordering::Relaxed);
-                        counters.bytes_out.fetch_add(out_size as usize, Ordering::Relaxed);
+                        counters
+                            .bytes_in
+                            .fetch_add(task.size as usize, Ordering::Relaxed);
+                        counters
+                            .bytes_out
+                            .fetch_add(out_size as usize, Ordering::Relaxed);
                         if low_res {
                             counters.low_res.fetch_add(1, Ordering::Relaxed);
                         }
@@ -699,7 +747,7 @@ pub fn convert_files_ctrl(
         || control.as_ref().map(|c| c.is_stopped()).unwrap_or(false);
     stats.error_messages = counters.messages.lock().unwrap().clone();
     let _ = t0;
-    if let Some(p) = progress.as_deref_mut() {
+    if let Some(p) = progress {
         p(total, total);
     }
     Ok(stats)
@@ -723,7 +771,8 @@ mod tests {
         });
         let mut cur = Cursor::new(Vec::new());
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 90);
-        enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+        enc.encode_image(&image::DynamicImage::ImageRgb8(img))
+            .unwrap();
         cur.into_inner()
     }
 
@@ -775,7 +824,11 @@ mod tests {
             ..Default::default()
         };
         let src_jpg = srcdir.join("IMG001.jpg");
-        std::fs::write(&src_jpg, crate::exif::inject_into_jpeg(jpeg_bytes(64, 32), &meta)).unwrap();
+        std::fs::write(
+            &src_jpg,
+            crate::exif::inject_into_jpeg(jpeg_bytes(64, 32), &meta),
+        )
+        .unwrap();
         let arw = fake_arw_with_preview(&srcdir, &jpeg_bytes(16, 12));
 
         let journal = WorkJournal::open(&root.join(".photon_work.sqlite")).unwrap();
@@ -802,7 +855,10 @@ mod tests {
             let md = std::fs::metadata(&p).unwrap();
             let mtime_ns = crate::scanner::mtime_ns_pub(&p);
             assert!(
-                journal.is_conversion_done(rel, md.len(), mtime_ns, &sig).unwrap().is_some(),
+                journal
+                    .is_conversion_done(rel, md.len(), mtime_ns, &sig)
+                    .unwrap()
+                    .is_some(),
                 "{rel} must be journal-marked after conversion"
             );
         }

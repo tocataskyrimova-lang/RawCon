@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+
+      # Toolchain version is pinned in rust-toolchain.toml (repo root);
+      # rustup on the runner picks it up from there.
+      - name: Show toolchain
+        run: rustc --version
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy (warnings denied)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test
+
+      - name: Release build
+        run: cargo build --release
+
+      - name: Smoke version stamp
+        run: ./target/release/rawcon.exe --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rawcon-windows
+          path: rust/target/release/rawcon.exe
+          if-no-files-found: error

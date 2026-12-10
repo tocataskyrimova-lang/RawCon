@@ -38,7 +38,10 @@ pub fn root_string(path: &Path) -> String {
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -60,9 +63,18 @@ pub fn win32_volume_info(drive_root: &str) -> (Option<String>, Option<String>, S
     // simpler: use the typed buffer pointer directly below.
     let _ = guid_ok;
     let guid: Option<String> = {
-        let end = guid_buf.iter().position(|&c| c == 0).unwrap_or(guid_buf.len());
-        let s = String::from_utf16_lossy(&guid_buf[..end]).trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
+        let end = guid_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(guid_buf.len());
+        let s = String::from_utf16_lossy(&guid_buf[..end])
+            .trim()
+            .to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     };
     let mut label_buf = vec![0u16; 261];
     let mut fs_buf = vec![0u16; 261];
@@ -88,7 +100,12 @@ pub fn win32_volume_info(drive_root: &str) -> (Option<String>, Option<String>, S
         let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
         String::from_utf16_lossy(&b[..end])
     };
-    (guid, Some(format!("{:08X}", serial)), read_str(&label_buf), read_str(&fs_buf))
+    (
+        guid,
+        Some(format!("{:08X}", serial)),
+        read_str(&label_buf),
+        read_str(&fs_buf),
+    )
 }
 
 #[cfg(not(windows))]
@@ -101,14 +118,7 @@ fn disk_space(root: &str) -> (i64, i64) {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let w = wide(root);
     let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            w.as_ptr(),
-            &mut avail,
-            &mut total,
-            &mut free,
-        )
-    };
+    let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
     if ok == 0 {
         (0, 0)
     } else {
@@ -160,18 +170,18 @@ pub fn query_device_serial(drive_root: &str) -> Option<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let out = cmd
-        .args(["-NoProfile", "-Command", &ps])
-        .output()
-        .ok()?;
+    let out = cmd.args(["-NoProfile", "-Command", &ps]).output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 pub fn inspect_path_volume(path: &Path, include_device_serial: bool) -> VolumeInfo {
-    let resolved = crate::scanner::strip_verbatim(
-        &path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
-    );
+    let resolved =
+        crate::scanner::strip_verbatim(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     let anchor = root_string(&resolved);
     let (guid, vol_serial, label, fs) = win32_volume_info(&anchor);
     // Fast path (disk listing / UI startup) must NOT spawn PowerShell.
@@ -196,7 +206,12 @@ pub fn inspect_path_volume(path: &Path, include_device_serial: bool) -> VolumeIn
         mount_point: anchor,
         capacity_bytes: cap,
         free_bytes: free,
-        status: if resolved.exists() { "ONLINE" } else { "OFFLINE" }.to_string(),
+        status: if resolved.exists() {
+            "ONLINE"
+        } else {
+            "OFFLINE"
+        }
+        .to_string(),
     }
 }
 
@@ -236,7 +251,10 @@ fn now_iso() -> String {
 /// Register or match a volume. Simplified equivalent of the Python registry:
 /// GUID match (device-serial mismatch => IDENTITY_CONFLICT row), else
 /// unique-serial+label match, else insert.
-pub fn register_or_match(conn: &Connection, info: &VolumeInfo) -> rusqlite::Result<(String, String)> {
+pub fn register_or_match(
+    conn: &Connection,
+    info: &VolumeInfo,
+) -> rusqlite::Result<(String, String)> {
     let now = now_iso();
     if let Some(guid) = &info.volume_guid {
         let row = conn
@@ -249,7 +267,11 @@ pub fn register_or_match(conn: &Connection, info: &VolumeInfo) -> rusqlite::Resu
         if let Some((vid, stored_dev)) = row {
             if let (Some(sd), Some(nd)) = (&stored_dev, &info.device_serial) {
                 if sd != nd {
-                    let seed = format!("{}:{}", guid, info.device_serial.clone().unwrap_or_default());
+                    let seed = format!(
+                        "{}:{}",
+                        guid,
+                        info.device_serial.clone().unwrap_or_default()
+                    );
                     let conflict_id = format!("VOL_{}", blake_hex_short(seed.as_bytes(), 12));
                     conn.execute(
                         "INSERT OR REPLACE INTO volumes (volume_id,volume_guid,volume_serial,device_serial,label,filesystem,mount_point,capacity_bytes,free_bytes,status,last_seen_at,notes)

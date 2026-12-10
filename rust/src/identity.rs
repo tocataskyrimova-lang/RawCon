@@ -24,17 +24,17 @@ pub fn make_photo_id_from_stat(relative_path: &str, file_size: u64, mtime_ns: i1
 /// Derive the photo id from an already-computed [`stat_digest`] (В1-7:
 /// callers that need both must not pay for the digest twice).
 pub fn make_photo_id_from_digest(digest: &str) -> String {
-    format!("PHO_{}", &digest[..16.min(digest.len())].to_uppercase())
+    format!("PHO_{}", digest[..16.min(digest.len())].to_uppercase())
 }
 
 pub fn make_frame_id(seed: &str) -> String {
-    format!("FRM_{}", &blake_hex(seed.as_bytes())[..16].to_uppercase())
+    format!("FRM_{}", blake_hex(seed.as_bytes())[..16].to_uppercase())
 }
 
 pub fn make_asset_id(digest: &str, role: &str) -> String {
     format!(
         "AST_{}",
-        &blake_hex(format!("{digest}:{role}").as_bytes())[..16].to_uppercase()
+        blake_hex(format!("{digest}:{role}").as_bytes())[..16].to_uppercase()
     )
 }
 

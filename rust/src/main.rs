@@ -167,7 +167,10 @@ enum BenchCmd {
 }
 
 fn print_json(v: &serde_json::Value) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap_or_else(|_| "{}".into()));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).unwrap_or_else(|_| "{}".into())
+    );
 }
 
 fn under_dirs(rel: &str, dirs: &[String]) -> bool {
@@ -191,10 +194,14 @@ fn main() {
         }
     }
     let cli = Cli::parse();
-    let code = if cli.ui || cli.cmd.is_none() {
-        run_ui(cli.port.unwrap_or(0))
+    let port = cli.port.unwrap_or(0);
+    let code = if cli.ui {
+        run_ui(port)
     } else {
-        run(cli.cmd.unwrap())
+        match cli.cmd {
+            Some(cmd) => run(cmd),
+            None => run_ui(port),
+        }
     };
     std::process::exit(code);
 }
@@ -242,14 +249,22 @@ fn acquire_single_instance() -> bool {
 /// current binary untouched. The renamed-out old image cannot be deleted
 /// while running, so it is cleaned up here on the next start.
 fn apply_pending_update() {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let exe = scanner::strip_verbatim(&exe);
     let pending = assemble::pending_exe_path(&exe);
     if !pending.exists() {
         return;
     }
-    let stem = exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "rawcon".into());
-    let ext = exe.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let stem = exe
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "rawcon".into());
+    let ext = exe
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
     let old = exe.with_file_name(if ext.is_empty() {
         format!("{stem}.old")
     } else {
@@ -320,12 +335,19 @@ fn run(cmd: Cmd) -> i32 {
             print_json(&serde_json::json!({"volumes": vols}));
             0
         }
-        Cmd::Scan { source, gap_minutes, scan_threads } => {
+        Cmd::Scan {
+            source,
+            gap_minutes,
+            scan_threads,
+        } => {
             let root = source.canonicalize().unwrap_or(source.clone());
             match scanner::scan_light_with(
                 &root,
                 gap_minutes,
-                scanner::ScanOptions { scan_threads, ..Default::default() },
+                scanner::ScanOptions {
+                    scan_threads,
+                    ..Default::default()
+                },
             ) {
                 Ok(r) => {
                     print_json(&serde_json::json!({
@@ -349,10 +371,18 @@ fn run(cmd: Cmd) -> i32 {
                 }
             }
         }
-        Cmd::Convert { source, dirs, profile, quality, long_edge, gap_minutes, use_external_decoder, verify_deep } => {
-            let root = scanner::strip_verbatim(
-                &source.canonicalize().unwrap_or_else(|_| source.clone()),
-            );
+        Cmd::Convert {
+            source,
+            dirs,
+            profile,
+            quality,
+            long_edge,
+            gap_minutes,
+            use_external_decoder,
+            verify_deep,
+        } => {
+            let root =
+                scanner::strip_verbatim(&source.canonicalize().unwrap_or_else(|_| source.clone()));
             let spec = match convert::spec_for(&profile, quality, long_edge) {
                 Ok(s) => s,
                 Err(e) => {
@@ -384,7 +414,15 @@ fn run(cmd: Cmd) -> i32 {
                 eprintln!("[convert] {done}/{total}");
             };
             let stats = match convert::convert_files_ctrl(
-                &root, &files, &spec, &journal, Some(&mut prog), None, use_external_decoder, None, verify_deep,
+                &root,
+                &files,
+                &spec,
+                &journal,
+                Some(&mut prog),
+                None,
+                use_external_decoder,
+                None,
+                verify_deep,
             ) {
                 Ok(s) => s,
                 Err(e) => {
@@ -406,9 +444,18 @@ fn run(cmd: Cmd) -> i32 {
                 "external_decoder_used": stats.external_decoder_used,
                 "error_messages": stats.error_messages,
             }));
-            if stats.errors == 0 { 0 } else { 1 }
+            if stats.errors == 0 {
+                0
+            } else {
+                1
+            }
         }
-        Cmd::Organize { source, target, gap_minutes, plan_only } => {
+        Cmd::Organize {
+            source,
+            target,
+            gap_minutes,
+            plan_only,
+        } => {
             let org = match organize::Organizer::new(&source, target.as_deref(), gap_minutes) {
                 Ok(o) => o,
                 Err(e) => {
@@ -442,7 +489,11 @@ fn run(cmd: Cmd) -> i32 {
             print_json(&serde_json::json!({"result": res}));
             0
         }
-        Cmd::OrganizeResume { source, target, gap_minutes } => {
+        Cmd::OrganizeResume {
+            source,
+            target,
+            gap_minutes,
+        } => {
             let org = match organize::Organizer::new(&source, target.as_deref(), gap_minutes) {
                 Ok(o) => o,
                 Err(e) => {
@@ -456,9 +507,12 @@ fn run(cmd: Cmd) -> i32 {
         }
         Cmd::Bench { cmd } => {
             let v = match cmd {
-                BenchCmd::Scan { source, gap_minutes, json: _, scan_threads } => {
-                    bench::bench_scan(&source, gap_minutes, scan_threads)
-                }
+                BenchCmd::Scan {
+                    source,
+                    gap_minutes,
+                    json: _,
+                    scan_threads,
+                } => bench::bench_scan(&source, gap_minutes, scan_threads),
                 BenchCmd::Convert {
                     source,
                     profile,
@@ -476,7 +530,14 @@ fn run(cmd: Cmd) -> i32 {
                 0
             }
         }
-        Cmd::Assemble { source, target, profile, gap_minutes, convert_missing, deploy } => {
+        Cmd::Assemble {
+            source,
+            target,
+            profile,
+            gap_minutes,
+            convert_missing,
+            deploy,
+        } => {
             let mut prog = |done: usize, total: usize| {
                 eprintln!("[assemble] {done}/{total}");
             };

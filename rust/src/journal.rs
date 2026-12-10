@@ -79,7 +79,10 @@ impl WorkJournal {
             );
             CREATE INDEX IF NOT EXISTS idx_move_status ON move_plan(status);",
         )?;
-        Ok(Self { conn, path: path.to_path_buf() })
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
     }
 
     /// Open a second connection to the same journal file (worker threads).
@@ -160,7 +163,11 @@ impl WorkJournal {
         format!("ORG_{}", blake_hex_short(seed.as_bytes(), 12))
     }
 
-    pub fn create_move_plan(&self, plan_id: &str, items: &[(String, String, String)]) -> rusqlite::Result<()> {
+    pub fn create_move_plan(
+        &self,
+        plan_id: &str,
+        items: &[(String, String, String)],
+    ) -> rusqlite::Result<()> {
         let now = now_iso();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM move_plan WHERE plan_id=?1", params![plan_id])?;
@@ -193,9 +200,9 @@ impl WorkJournal {
     pub fn pending_rows(&self, plan_id: Option<&str>) -> rusqlite::Result<Vec<MoveRow>> {
         let mut out = Vec::new();
         if let Some(pid) = plan_id {
-            let mut st = self
-                .conn
-                .prepare("SELECT * FROM move_plan WHERE plan_id=?1 AND status='PENDING' ORDER BY seq")?;
+            let mut st = self.conn.prepare(
+                "SELECT * FROM move_plan WHERE plan_id=?1 AND status='PENDING' ORDER BY seq",
+            )?;
             let rows = st.query_map(params![pid], Self::row_to_move)?;
             for r in rows {
                 out.push(r?);
@@ -235,7 +242,11 @@ impl WorkJournal {
     pub fn plan_stats(&self, plan_id: &str) -> (i64, i64) {
         let total: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM move_plan WHERE plan_id=?1", params![plan_id], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM move_plan WHERE plan_id=?1",
+                params![plan_id],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
         let moved: i64 = self
             .conn
@@ -259,11 +270,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join(WORK_DB_FILENAME);
         let j = WorkJournal::open(&db).unwrap();
-        assert!(j.is_conversion_done("a/b.jpg", 1, 2, "P").unwrap().is_none());
-        j.mark_conversion_done("a/b.jpg", 1, 2, "P", "a/Img/b.jpg", None).unwrap();
-        assert!(j.is_conversion_done("a/b.jpg", 1, 2, "P").unwrap().is_some());
+        assert!(j
+            .is_conversion_done("a/b.jpg", 1, 2, "P")
+            .unwrap()
+            .is_none());
+        j.mark_conversion_done("a/b.jpg", 1, 2, "P", "a/Img/b.jpg", None)
+            .unwrap();
+        assert!(j
+            .is_conversion_done("a/b.jpg", 1, 2, "P")
+            .unwrap()
+            .is_some());
         let pid = WorkJournal::new_plan_id();
-        j.create_move_plan(&pid, &[("s".into(), "d".into(), "raw".into())]).unwrap();
+        j.create_move_plan(&pid, &[("s".into(), "d".into(), "raw".into())])
+            .unwrap();
         assert_eq!(j.unfinished_plan_id().as_deref(), Some(pid.as_str()));
         j.mark_moved(&pid, 0).unwrap();
         assert!(j.unfinished_plan_id().is_none());

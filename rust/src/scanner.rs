@@ -9,13 +9,29 @@ use walkdir::WalkDir;
 use crate::exif;
 use crate::identity::{make_photo_id_from_digest, stat_digest};
 
-pub const RAW_EXTS: &[&str] = &[".arw", ".cr2", ".cr3", ".dng", ".nef", ".raf", ".orf", ".rw2"];
+pub const RAW_EXTS: &[&str] = &[
+    ".arw", ".cr2", ".cr3", ".dng", ".nef", ".raf", ".orf", ".rw2",
+];
 pub const RASTER_EXTS: &[&str] = &[".jpg", ".jpeg", ".tif", ".tiff"];
 pub const SKIP_DIR_NAMES: &[&str] = &[".photon_out", ".photon", "img"];
 pub const EXCLUDED_DIRS: &[&str] = &[
-    ".git", "__pycache__", "$recycle.bin", "system volume information", "windows",
-    "program files", "program files (x86)", "programdata", "appdata", "temp", "tmp",
-    "cache", "gpucache", "code cache", "node_modules", "thumbnails", "captureone",
+    ".git",
+    "__pycache__",
+    "$recycle.bin",
+    "system volume information",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "appdata",
+    "temp",
+    "tmp",
+    "cache",
+    "gpucache",
+    "code cache",
+    "node_modules",
+    "thumbnails",
+    "captureone",
 ];
 pub const MIN_RASTER_BYTES: u64 = 15360;
 
@@ -97,9 +113,13 @@ pub fn is_reparse_point(path: &Path) -> bool {
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
         };
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        return attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
     {
@@ -113,7 +133,10 @@ pub fn is_organized_img_dir(img_dir: &Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase() == "img")
         .unwrap_or(false)
-        && img_dir.parent().map(|p| p.join("Оригиналы").exists()).unwrap_or(false)
+        && img_dir
+            .parent()
+            .map(|p| p.join("Оригиналы").exists())
+            .unwrap_or(false)
 }
 
 pub fn extract_frame_number(filename: &str) -> Option<i64> {
@@ -134,7 +157,10 @@ pub fn extract_frame_number(filename: &str) -> Option<i64> {
     // P followed by exactly 3 digits, then the frame number.
     let b = upper.as_bytes();
     if b.len() > 5 && b[0] == b'P' && b[1..4].iter().all(|c| c.is_ascii_digit()) {
-        let digits: String = upper[4..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = upper[4..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         if (1..=6).contains(&digits.len()) && digits.len() >= 3 {
             return digits.parse().ok();
         }
@@ -210,7 +236,7 @@ fn auto_inventory_threads(drive_type: u32, parallelism: usize) -> usize {
     if drive_type == crate::volume::DRIVE_REMOVABLE {
         2
     } else {
-        parallelism.min(8).max(1)
+        parallelism.clamp(1, 8)
     }
 }
 
@@ -220,7 +246,7 @@ fn auto_exif_threads(drive_type: u32, parallelism: usize) -> usize {
     if drive_type == crate::volume::DRIVE_REMOVABLE {
         2
     } else {
-        parallelism.min(8).max(1)
+        parallelism.clamp(1, 8)
     }
 }
 
@@ -289,7 +315,14 @@ fn inventory_candidate(
         .map(|r| r.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| path.file_name().unwrap().to_string_lossy().to_string());
     let mtime_ns = md.modified().map(mtime_ns_from).unwrap_or(0);
-    InventoryOutcome::Candidate(RawEntry { path, rel_path, size, mtime_ns, ext, is_raw })
+    InventoryOutcome::Candidate(RawEntry {
+        path,
+        rel_path,
+        size,
+        mtime_ns,
+        ext,
+        is_raw,
+    })
 }
 
 /// Build the RAW directory tree from a dir -> (count, bytes) map.
@@ -332,7 +365,11 @@ fn build_raw_tree(own_map: &BTreeMap<String, (usize, u64)>) -> Option<DirNode> {
         children_of.entry(parent).or_default().push(rel.clone());
     }
 
-    fn build(rel: &str, full: &BTreeMap<String, (usize, u64)>, children_of: &BTreeMap<String, Vec<String>>) -> DirNode {
+    fn build(
+        rel: &str,
+        full: &BTreeMap<String, (usize, u64)>,
+        children_of: &BTreeMap<String, Vec<String>>,
+    ) -> DirNode {
         let (own_c, own_b) = full.get(rel).copied().unwrap_or((0, 0));
         let mut node = DirNode {
             rel_path: rel.to_string(),
@@ -355,13 +392,24 @@ fn build_raw_tree(own_map: &BTreeMap<String, (usize, u64)>) -> Option<DirNode> {
     Some(build(".", &full, &children_of))
 }
 
-pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> std::io::Result<ScanResult> {
+pub fn scan_light_with(
+    root: &Path,
+    gap_minutes: i64,
+    opts: ScanOptions<'_>,
+) -> std::io::Result<ScanResult> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     let root = strip_verbatim(&root.canonicalize()?);
     let excluded: HashSet<&str> = EXCLUDED_DIRS.iter().copied().collect();
-    let ScanOptions { include_organized_img, control, on_tree_ready, timings, scan_threads, inventory_threads } = opts;
+    let ScanOptions {
+        include_organized_img,
+        control,
+        on_tree_ready,
+        timings,
+        scan_threads,
+        inventory_threads,
+    } = opts;
     let mut result = ScanResult {
         source_root: root.clone(),
         files: Vec::new(),
@@ -386,7 +434,9 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
     // Removable media caps parallelism at 2 (owner amendment).
     let t_inventory = Instant::now();
     let drive_type = crate::volume::drive_type_for_path(&root);
-    let parallelism = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let parallelism = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let inv_cap = inventory_threads
         .filter(|n| *n > 0)
         .unwrap_or_else(|| auto_inventory_threads(drive_type, parallelism));
@@ -403,10 +453,10 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
             };
             if ft.is_dir() {
                 let name = e.file_name().to_string_lossy().to_lowercase();
-                if SKIP_DIR_NAMES.contains(&name.as_str()) {
-                    if !(name == "img" && include_organized_img && is_organized_img_dir(&e.path())) {
-                        continue;
-                    }
+                if SKIP_DIR_NAMES.contains(&name.as_str())
+                    && !(name == "img" && include_organized_img && is_organized_img_dir(&e.path()))
+                {
+                    continue;
                 }
                 if excluded.contains(name.as_str()) {
                     continue;
@@ -457,20 +507,21 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
                     }
                 }
                 let mut local: Vec<RawEntry> = Vec::new();
-                let handle = |path: PathBuf, md: &std::fs::Metadata, local: &mut Vec<RawEntry>| -> bool {
-                    match inventory_candidate(path, md, root_ref, &control) {
-                        InventoryOutcome::Candidate(r) => {
-                            local.push(r);
-                            true
+                let handle =
+                    |path: PathBuf, md: &std::fs::Metadata, local: &mut Vec<RawEntry>| -> bool {
+                        match inventory_candidate(path, md, root_ref, &control) {
+                            InventoryOutcome::Candidate(r) => {
+                                local.push(r);
+                                true
+                            }
+                            InventoryOutcome::Excluded => {
+                                excluded_counter.fetch_add(1, Ordering::Relaxed);
+                                true
+                            }
+                            InventoryOutcome::Stopped => false,
+                            InventoryOutcome::Skipped => true,
                         }
-                        InventoryOutcome::Excluded => {
-                            excluded_counter.fetch_add(1, Ordering::Relaxed);
-                            true
-                        }
-                        InventoryOutcome::Stopped => false,
-                        InventoryOutcome::Skipped => true,
-                    }
-                };
+                    };
                 if seg_idx < segments_ref.len() {
                     // Segment root itself counts as one dir (its subdirs are
                     // counted at depth >= 1 below).
@@ -484,7 +535,10 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
                         if e.file_type().is_dir() {
                             let name = e.file_name().to_string_lossy().to_lowercase();
                             if SKIP_DIR_NAMES.contains(&name.as_str()) {
-                                if name == "img" && include_organized_img && is_organized_img_dir(e.path()) {
+                                if name == "img"
+                                    && include_organized_img
+                                    && is_organized_img_dir(e.path())
+                                {
                                     return true;
                                 }
                                 return false;
@@ -561,7 +615,11 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
                 .parent()
                 .map(|p| {
                     let s = p.to_string_lossy().replace('\\', "/");
-                    if s.is_empty() { ".".to_string() } else { s }
+                    if s.is_empty() {
+                        ".".to_string()
+                    } else {
+                        s
+                    }
                 })
                 .unwrap_or_else(|| ".".to_string());
             let e = own_map.entry(dir_rel).or_insert((0, 0));
@@ -629,7 +687,9 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
                     let lf = LightFile {
                         identity_key: digest.clone(),
                         photo_id: make_photo_id_from_digest(&digest),
-                        frame_number: extract_frame_number(&cand.path.file_name().unwrap().to_string_lossy()),
+                        frame_number: extract_frame_number(
+                            &cand.path.file_name().unwrap().to_string_lossy(),
+                        ),
                         path: cand.path.clone(),
                         rel_path: cand.rel_path.clone(),
                         size: cand.size,
@@ -669,8 +729,16 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
         std::collections::HashMap::new();
     for lf in &result.files {
         let key = (
-            lf.camera_make.clone().unwrap_or_default().trim().to_string(),
-            lf.camera_model.clone().unwrap_or_default().trim().to_string(),
+            lf.camera_make
+                .clone()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            lf.camera_model
+                .clone()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
         );
         if key != (String::new(), String::new()) {
             let cs = cam_map.entry(key.clone()).or_insert_with(|| CameraSummary {
@@ -719,7 +787,9 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
     cameras.sort_by(|a, b| {
         let ta = a.arw + a.cr2 + a.other_raw + a.jpg;
         let tb = b.arw + b.cr2 + b.other_raw + b.jpg;
-        tb.cmp(&ta).then(a.make.cmp(&b.make)).then(a.model.cmp(&b.model))
+        tb.cmp(&ta)
+            .then(a.make.cmp(&b.make))
+            .then(a.model.cmp(&b.model))
     });
     result.cameras = cameras;
     if let Some(t) = timings {
@@ -727,7 +797,6 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
     }
     Ok(result)
 }
-
 
 pub fn tree_to_json(node: &DirNode) -> serde_json::Value {
     serde_json::json!({
@@ -766,19 +835,31 @@ mod tests {
         std::fs::write(sub.join("DSC0001.ARW"), b"II*\x00\x08\x00\x00\x00").unwrap();
         // Real raster with EXIF (>= MIN_RASTER_BYTES) so Phase 2 accepts it.
         let img = image::RgbImage::from_fn(480, 320, |x, y| {
-            let h = (x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263))) ^ 0x9E3779B9;
-            image::Rgb([((h >> 16) & 0xFF) as u8, ((h >> 8) & 0xFF) as u8, (h & 0xFF) as u8])
+            let h = (x
+                .wrapping_mul(374761393)
+                .wrapping_add(y.wrapping_mul(668265263)))
+                ^ 0x9E3779B9;
+            image::Rgb([
+                ((h >> 16) & 0xFF) as u8,
+                ((h >> 8) & 0xFF) as u8,
+                (h & 0xFF) as u8,
+            ])
         });
         let mut cur = Cursor::new(Vec::new());
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 90);
-        enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+        enc.encode_image(&image::DynamicImage::ImageRgb8(img))
+            .unwrap();
         let meta = crate::exif::Meta {
             make: Some("Canon".into()),
             model: Some("EOS R5".into()),
             capture_time: Some("2026-01-15 10:00:00".into()),
             ..Default::default()
         };
-        std::fs::write(sub.join("DSC0002.jpg"), crate::exif::inject_into_jpeg(cur.into_inner(), &meta)).unwrap();
+        std::fs::write(
+            sub.join("DSC0002.jpg"),
+            crate::exif::inject_into_jpeg(cur.into_inner(), &meta),
+        )
+        .unwrap();
 
         let control = crate::job::JobControl::new();
         let seen: Arc<Mutex<Vec<(String, String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -823,7 +904,10 @@ mod tests {
         assert_eq!(result.files[0].rel_path, "a/DSC0001.ARW");
         assert_eq!(result.files[1].rel_path, "a/DSC0002.jpg");
         assert_eq!(result.rejected_jpgs, 0);
-        assert!(result.cameras.iter().any(|c| c.make == "Canon" && c.jpg == 1));
+        assert!(result
+            .cameras
+            .iter()
+            .any(|c| c.make == "Canon" && c.jpg == 1));
         assert_eq!(result.raw_tree.as_ref().unwrap().recursive_raw_count, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -857,16 +941,10 @@ mod tests {
         assert_eq!(tree.recursive_raw_count, 5050);
         assert_eq!(tree.recursive_raw_bytes, 5000 * 100 + 50 * 10);
         assert_eq!(tree.children.len(), 5001);
-        // Deepest chain node has its own count and no children.
+        // The n00 chain head carries its own count.
         let mut node = &tree;
-        loop {
-            match node.children.iter().find(|c| c.rel_path.ends_with("n00")) {
-                Some(c) => {
-                    node = c;
-                    break;
-                }
-                None => break,
-            }
+        if let Some(c) = node.children.iter().find(|c| c.rel_path.ends_with("n00")) {
+            node = c;
         }
         assert_eq!(node.own_raw_count, 1);
     }
@@ -894,7 +972,11 @@ mod tests {
             let sub = dir.join(format!("top{d:02}")).join("leaf");
             std::fs::create_dir_all(&sub).unwrap();
             for i in 0..3 {
-                std::fs::write(sub.join(format!("DSC{d}{i}.ARW")), b"II*\x00\x08\x00\x00\x00").unwrap();
+                std::fs::write(
+                    sub.join(format!("DSC{d}{i}.ARW")),
+                    b"II*\x00\x08\x00\x00\x00",
+                )
+                .unwrap();
             }
         }
         std::fs::write(dir.join("ROOT1.ARW"), b"II*\x00\x08\x00\x00\x00").unwrap();
@@ -942,7 +1024,13 @@ mod tests {
         let link = dir.join("link");
         use std::os::windows::process::CommandExt as _;
         let st = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
             .creation_flags(0x0800_0000)
             .status()
             .expect("mklink");
