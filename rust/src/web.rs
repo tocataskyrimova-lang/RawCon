@@ -33,12 +33,17 @@ pub struct JobInfo {
     pub moved: usize,
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
+    pub started_at: Option<std::time::Instant>,
+    pub finished_at: Option<std::time::Instant>,
+    pub job_seq: u64,
 }
 
 pub struct AppState {
     pub job: Mutex<JobInfo>,
     pub control: Mutex<Option<JobControl>>,
     pub db_root: Mutex<PathBuf>,
+    /// RAW tree published after scan Phase 1, before EXIF reading finishes.
+    pub partial_tree: Mutex<Option<serde_json::Value>>,
 }
 
 impl AppState {
@@ -50,6 +55,7 @@ impl AppState {
             }),
             control: Mutex::new(None),
             db_root: Mutex::new(db_root),
+            partial_tree: Mutex::new(None),
         }
     }
 
@@ -59,17 +65,23 @@ impl AppState {
             return Err("A job is already running".into());
         }
         let control = JobControl::new();
+        let seq = job.job_seq + 1;
         *job = JobInfo {
             kind: kind.to_string(),
             status: "running".into(),
+            started_at: Some(std::time::Instant::now()),
+            job_seq: seq,
             ..Default::default()
         };
         *self.control.lock().unwrap() = Some(control.clone());
+        *self.partial_tree.lock().unwrap() = None;
         Ok(control)
     }
 
     fn finish_job(&self, result: Result<serde_json::Value, String>) {
+        *self.partial_tree.lock().unwrap() = None;
         let mut job = self.job.lock().unwrap();
+        job.finished_at = Some(std::time::Instant::now());
         match result {
             Ok(v) => {
                 let stopped = v.get("stopped").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -79,6 +91,20 @@ impl AppState {
             Err(e) => {
                 job.status = "error".into();
                 job.error = Some(e);
+            }
+        }
+        // Preserve final live counters after the control handle is dropped.
+        let ctrl = self.control.lock().unwrap().clone();
+        if let Some(c) = ctrl {
+            job.converted = job.converted.max(c.converted.load(Ordering::Relaxed));
+            job.skipped_done = job.skipped_done.max(c.skipped.load(Ordering::Relaxed));
+            job.errors = job.errors.max(c.errors.load(Ordering::Relaxed));
+            job.low_res_previews = job.low_res_previews.max(c.low_res.load(Ordering::Relaxed));
+            let d = c.done.load(Ordering::Relaxed);
+            let t = c.total.load(Ordering::Relaxed);
+            if t > 0 {
+                job.done = d;
+                job.total = t;
             }
         }
         *self.control.lock().unwrap() = None;
@@ -93,26 +119,65 @@ impl AppState {
 
     fn snapshot(&self) -> serde_json::Value {
         let job = self.job.lock().unwrap();
-        let (ctrl_done, ctrl_total, ctrl_current) = match self.control.lock().unwrap().as_ref() {
-            Some(c) => (
-                c.done.load(Ordering::Relaxed),
-                c.total.load(Ordering::Relaxed),
-                c.current.lock().map(|g| g.clone()).unwrap_or_default(),
-            ),
-            None => (0, 0, String::new()),
-        };
+        let ctrl = self.control.lock().unwrap().clone();
         let running = job.status == "running";
+        let (ctrl_done, ctrl_total, ctrl_current, ctrl_converted, ctrl_skipped, ctrl_errors, ctrl_low_res) =
+            match &ctrl {
+                Some(c) => (
+                    c.done.load(Ordering::Relaxed),
+                    c.total.load(Ordering::Relaxed),
+                    c.current.lock().map(|g| g.clone()).unwrap_or_default(),
+                    c.converted.load(Ordering::Relaxed),
+                    c.skipped.load(Ordering::Relaxed),
+                    c.errors.load(Ordering::Relaxed),
+                    c.low_res.load(Ordering::Relaxed),
+                ),
+                None => (0, 0, String::new(), 0, 0, 0, 0),
+            };
+        // While running, live control counters win (inventory phase keeps
+        // total == 0 with done == candidates found so far).
+        let has_ctrl = ctrl.is_some();
+        let eff_done = if running && has_ctrl { ctrl_done } else { job.done };
+        let eff_total = if running && (has_ctrl || ctrl_total > 0) { ctrl_total } else { job.total };
+        let eff_converted = if running { ctrl_converted } else { job.converted };
+        let eff_skipped = if running { ctrl_skipped } else { job.skipped_done };
+        let eff_errors = if running { ctrl_errors } else { job.errors };
+        let eff_low_res = if running { ctrl_low_res } else { job.low_res_previews };
+        let elapsed = job.started_at.map(|t| {
+            let end = job.finished_at.unwrap_or_else(std::time::Instant::now);
+            end.duration_since(t).as_secs_f64()
+        });
+        // Activity rate: converted files for Stage 1, items done for other jobs.
+        let activity = if eff_converted > 0 { eff_converted } else { eff_done };
+        let fps = match elapsed {
+            Some(e) if e > 0.0 && activity > 0 => activity as f64 / e,
+            _ => 0.0,
+        };
+        let eta = match elapsed {
+            Some(e) if e > 0.0 && activity > 0 && eff_total > eff_done => {
+                Some((eff_total - eff_done) as f64 / (activity as f64 / e))
+            }
+            _ => None,
+        };
+        let phase = ctrl.as_ref().map(|c| c.phase_value()).unwrap_or_default();
+        let partial_tree = self.partial_tree.lock().map(|g| g.clone()).unwrap_or(None);
         serde_json::json!({
+            "job_seq": job.job_seq,
+            "phase": phase,
+            "partial_tree": partial_tree,
             "kind": job.kind,
             "status": job.status,
-            "done": if running && ctrl_total > 0 { ctrl_done } else { job.done },
-            "total": if running && ctrl_total > 0 { ctrl_total } else { job.total },
+            "done": eff_done,
+            "total": eff_total,
             "current": if running && !ctrl_current.is_empty() { ctrl_current } else { job.current.clone() },
-            "converted": job.converted,
-            "skipped_done": job.skipped_done,
-            "errors": job.errors,
-            "low_res_previews": job.low_res_previews,
+            "converted": eff_converted,
+            "skipped_done": eff_skipped,
+            "errors": eff_errors,
+            "low_res_previews": eff_low_res,
             "moved": job.moved,
+            "elapsed_sec": elapsed,
+            "fps": fps,
+            "eta_sec": eta,
             "result": job.result,
             "error": job.error,
         })
@@ -301,6 +366,64 @@ fn err_json(msg: &str) -> serde_json::Value {
     serde_json::json!({"error": msg})
 }
 
+/// Native Windows folder-picker dialog (SHBrowseForFolderW). Runs on the
+/// request thread and blocks until the user confirms or cancels.
+fn browse_folder_dialog(title: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows_sys::Win32::UI::Shell::{
+            SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        };
+        unsafe {
+            // COM apartment for the shell dialog; result ignored (already init ok).
+            let _ = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED as u32);
+            let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut display = [0u16; 260];
+            let bi = BROWSEINFOW {
+                hwndOwner: std::ptr::null_mut(),
+                pidlRoot: std::ptr::null_mut(),
+                pszDisplayName: display.as_mut_ptr(),
+                lpszTitle: title_w.as_ptr(),
+                ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+                lpfn: None,
+                lParam: 0,
+                iImage: 0,
+            };
+            let pidl = SHBrowseForFolderW(&bi);
+            let result = if pidl.is_null() {
+                None
+            } else {
+                let mut path_buf = [0u16; 1024];
+                let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+                windows_sys::Win32::System::Com::CoTaskMemFree(pidl as *mut std::ffi::c_void);
+                if ok == 0 {
+                    None
+                } else {
+                    let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                    Some(String::from_utf16_lossy(&path_buf[..len]))
+                }
+            };
+            CoUninitialize();
+            result
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        None
+    }
+}
+
+fn handle_browse_folder(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+    let title = json_str(&v, "title").unwrap_or("Выберите папку").to_string();
+    match browse_folder_dialog(&title) {
+        Some(path) => respond_json(stream, 200, &serde_json::json!({"path": path})),
+        None => respond_json(stream, 200, &serde_json::json!({"cancelled": true})),
+    }
+}
+
 // --- DB helpers --------------------------------------------------------------
 
 fn db_path_for(root: &Path) -> PathBuf {
@@ -358,14 +481,42 @@ fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<At
     match (req.method.as_str(), path) {
         ("GET", "/") => respond(&mut stream, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
         ("GET", "/api/state") => {
-            let root = state.db_root.lock().unwrap().clone();
-            let (has_db, sessions_count) = match open_readonly_db(&root) {
-                Some(conn) => (true, count_sessions(&conn)),
-                None => (false, 0),
-            };
+            let root = resolve_db_root(state, &req.query);
+            let (has_db, sessions_count, photos_count, derivatives_count, derivatives_bytes, volumes_online, volumes_total) =
+                match open_readonly_db(&root) {
+                    Some(conn) => {
+                        let q1 = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+                        let mounts: Vec<String> = {
+                            let mut st = match conn.prepare("SELECT mount_point FROM volumes") {
+                                Ok(s) => s,
+                                Err(_) => return respond_json(&mut stream, 500, &err_json("db query failed")),
+                            };
+                            st.query_map([], |r| r.get::<_, String>(0))
+                                .map(|rows| rows.flatten().collect())
+                                .unwrap_or_default()
+                        };
+                        let total = mounts.len() as i64;
+                        let online = mounts.iter().filter(|m| Path::new(m.as_str()).exists()).count() as i64;
+                        (
+                            true,
+                            count_sessions(&conn),
+                            q1("SELECT COUNT(*) FROM photos"),
+                            q1("SELECT COUNT(*) FROM derivatives"),
+                            q1("SELECT COALESCE(SUM(file_size), 0) FROM derivatives"),
+                            online,
+                            total,
+                        )
+                    }
+                    None => (false, 0, 0, 0, 0, 0, 0),
+                };
             respond_json(&mut stream, 200, &serde_json::json!({
                 "has_db": has_db,
                 "sessions_count": sessions_count,
+                "photos_count": photos_count,
+                "derivatives_count": derivatives_count,
+                "derivatives_bytes": derivatives_bytes,
+                "volumes_online": volumes_online,
+                "volumes_total": volumes_total,
                 "db_root": root.to_string_lossy(),
                 "has_sessions": sessions_count > 0,
             }))
@@ -405,6 +556,7 @@ fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<At
             }
             respond_json(&mut stream, 200, &state.snapshot())
         }
+        ("POST", "/api/browse-folder") => handle_browse_folder(&mut stream, &req.body),
         ("POST", "/api/shutdown") => {
             shutdown.store(true, Ordering::Relaxed);
             respond_json(&mut stream, 200, &serde_json::json!({"ok": true}))
@@ -450,11 +602,22 @@ fn handle_scan(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -> st
         return respond_json(stream, 400, &err_json("source not found"));
     }
     let st = state.clone();
-    match start_job(st, "scan", move |_st, control| {
+    match start_job(st, "scan", move |st2, control| {
+        // Publish the RAW tree as soon as inventory (Phase 1) completes.
+        let st_tree = st2.clone();
+        let on_tree = move |tree: &crate::scanner::DirNode| {
+            if let Ok(mut g) = st_tree.partial_tree.lock() {
+                *g = Some(crate::scanner::tree_to_json(tree));
+            }
+        };
         let result = crate::scanner::scan_light_with(
             &source,
             90,
-            ScanOptions { include_organized_img: false, control: Some(control) },
+            ScanOptions {
+                include_organized_img: false,
+                control: Some(control),
+                on_tree_ready: Some(&on_tree),
+            },
         )
         .map_err(|e| e.to_string())?;
         Ok(scan_json(&result))
@@ -485,7 +648,7 @@ fn handle_convert(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) ->
         let scan = crate::scanner::scan_light_with(
             &root,
             90,
-            ScanOptions { include_organized_img: false, control: Some(control.clone()) },
+            ScanOptions { include_organized_img: false, control: Some(control.clone()), on_tree_ready: None },
         )
         .map_err(|e| e.to_string())?;
         let files: Vec<PathBuf> = scan
@@ -638,12 +801,12 @@ fn handle_assemble(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -
     let gap = v.get("gap_minutes").and_then(|x| x.as_i64()).unwrap_or(90);
     let st = state.clone();
     let target_for_state = target.clone();
-    match start_job(st, "assemble", move |st2, _control| {
+    match start_job(st, "assemble", move |st2, control| {
         let mut prog = |done: usize, total: usize| {
             st2.set_progress(done, total, "");
         };
         let result = crate::assemble::assemble(
-            &source, &target, &profile, convert_missing, deploy, gap, Some(&mut prog),
+            &source, &target, &profile, convert_missing, deploy, gap, Some(&mut prog), Some(control),
         )?;
         *st2.db_root.lock().unwrap() = target_for_state.clone();
         {
@@ -670,13 +833,25 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
     let root = resolve_db_root(state, query);
     let Some(conn) = open_readonly_db(&root) else {
         return respond_json(stream, 200, &serde_json::json!({
-            "sessions": [], "cameras": [], "db_root": root.to_string_lossy(),
+            "sessions": [], "cameras": [], "years": [], "db_root": root.to_string_lossy(),
             "error": "database not found",
         }));
     };
     let cameras: Vec<String> = {
         let mut st = match conn.prepare(
             "SELECT DISTINCT camera_model FROM photos WHERE camera_model IS NOT NULL AND camera_model<>'' ORDER BY 1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return respond_json(stream, 500, &err_json("db query failed")),
+        };
+        st.query_map([], |r| r.get::<_, String>(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    };
+    let years: Vec<String> = {
+        let mut st = match conn.prepare(
+            "SELECT DISTINCT substr(date_folder,1,4) FROM sessions \
+             WHERE status='ACTIVE' AND substr(date_folder,1,1) GLOB '[0-9]' ORDER BY 1 DESC",
         ) {
             Ok(s) => s,
             Err(_) => return respond_json(stream, 500, &err_json("db query failed")),
@@ -749,7 +924,8 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
                          (SELECT ol.original_filename FROM original_locations ol WHERE ol.photo_id=p.photo_id LIMIT 1), \
                          (SELECT d.relative_path FROM derivatives d WHERE d.photo_id=p.photo_id ORDER BY d.derivative_id LIMIT 1), \
                          (SELECT d.width FROM derivatives d WHERE d.photo_id=p.photo_id ORDER BY d.derivative_id LIMIT 1), \
-                         (SELECT d.height FROM derivatives d WHERE d.photo_id=p.photo_id ORDER BY d.derivative_id LIMIT 1) \
+                         (SELECT d.height FROM derivatives d WHERE d.photo_id=p.photo_id ORDER BY d.derivative_id LIMIT 1), \
+                         p.iso, p.exposure_time, p.f_number, p.lens_model, p.frame_seq \
                          FROM photos p WHERE p.session_id=?1 ORDER BY p.frame_seq",
                     )?;
                     let prows = pst.query_map(params![sid], |r| {
@@ -761,6 +937,11 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
                             "derivative_path": r.get::<_, Option<String>>(4)?,
                             "derivative_width": r.get::<_, Option<i64>>(5)?,
                             "derivative_height": r.get::<_, Option<i64>>(6)?,
+                            "iso": r.get::<_, Option<i64>>(7)?,
+                            "exposure_time": r.get::<_, Option<String>>(8)?,
+                            "f_number": r.get::<_, Option<f64>>(9)?,
+                            "lens_model": r.get::<_, Option<String>>(10)?,
+                            "frame_seq": r.get::<_, Option<i64>>(11)?,
                         }))
                     })?;
                     prows.flatten().collect()
@@ -829,6 +1010,7 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
     respond_json(stream, 200, &serde_json::json!({
         "sessions": sessions,
         "cameras": cameras,
+        "years": years,
         "db_root": root.to_string_lossy(),
     }))
 }

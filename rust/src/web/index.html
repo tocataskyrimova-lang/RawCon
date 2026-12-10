@@ -16,6 +16,7 @@
   button { background: #0a64d8; color: #fff; border: 0; border-radius: 6px; padding: 7px 14px; cursor: pointer; margin-right: 6px; }
   button:disabled { background: #39424f; cursor: default; }
   button.secondary { background: #39424f; }
+  button.browse { background: #39424f; padding: 6px 10px; }
   table { border-collapse: collapse; width: 100%; margin-top: 10px; }
   th, td { border-bottom: 1px solid #2c333e; padding: 6px 8px; text-align: left; font-size: 14px; }
   th { color: #9fb0c3; font-weight: 600; }
@@ -24,15 +25,41 @@
   .banner { background: #5a4310; border: 1px solid #8a6d1f; color: #ffe9a8; border-radius: 6px; padding: 8px 10px; margin: 10px 0; display: none; }
   pre { background: #12151a; border: 1px solid #2c333e; border-radius: 6px; padding: 10px; overflow: auto; font-size: 12px; }
   .grid { display: grid; grid-template-columns: 300px 1fr; gap: 14px; }
-  .sess { padding: 8px; border: 1px solid #2c333e; border-radius: 6px; margin-bottom: 8px; cursor: pointer; background: #12151a; }
+  .sess { padding: 8px; border: 1px solid #2c333e; border-radius: 6px; margin-bottom: 8px; cursor: pointer; background: #12151a; display: flex; gap: 10px; align-items: flex-start; }
   .sess:hover { border-color: #0a64d8; }
-  .thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .sess.active { border-color: #0a64d8; background: #17202c; }
+  .sess img.cover { width: 72px; height: 54px; object-fit: cover; border-radius: 4px; flex: none; background: #000; }
+  .sess .stitle { font-weight: 600; font-size: 14px; }
+  .sess .ssub { color: #9fb0c3; font-size: 12px; margin-top: 2px; }
+  .badge { display: inline-block; font-size: 11px; border-radius: 8px; padding: 1px 8px; margin-left: 6px; vertical-align: middle; }
+  .badge.ok { background: #14451f; color: #9fe8b0; }
+  .badge.partial { background: #5a4310; color: #ffe9a8; }
+  .thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
   .thumbs figure { margin: 0; }
   .thumbs img { width: 100%; border-radius: 6px; cursor: zoom-in; background: #000; }
-  .thumbs figcaption { font-size: 11px; color: #9fb0c3; word-break: break-all; }
+  .thumbs figcaption { font-size: 11px; color: #c9d4e2; word-break: break-all; margin-top: 4px; }
+  .thumbs figcaption .exif { color: #9fb0c3; }
   #modal { position: fixed; inset: 0; background: rgba(0,0,0,.88); display: none; align-items: center; justify-content: center; z-index: 10; }
-  #modal img { max-width: 94vw; max-height: 90vh; }
+  #modal .modal-box { text-align: center; max-width: 96vw; }
+  #modal img { max-width: 94vw; max-height: 78vh; }
+  #modalTitle { margin: 8px 0 2px; font-size: 15px; }
+  #modalExif { color: #9fb0c3; font-size: 13px; margin-bottom: 8px; }
   .hidden { display: none !important; }
+  .tree-toggle { background: transparent; color: #9fb0c3; border: 0; padding: 0 2px; margin-right: 2px; cursor: pointer; font-size: 12px; width: 18px; }
+  .jobpanel { border-color: #0a64d8; }
+  .result-card { background: #12151a; border: 1px solid #2f6db3; border-radius: 8px; padding: 12px 14px; margin-top: 12px; }
+  .result-card h3 { margin: 0 0 8px; font-size: 15px; }
+  .statgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-bottom: 10px; }
+  .statcell { background: #1c2129; border: 1px solid #2c333e; border-radius: 6px; padding: 8px 10px; }
+  .statcell .v { font-size: 19px; font-weight: 600; }
+  .statcell .k { color: #9fb0c3; font-size: 12px; }
+  .sumgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .sumcard { background: #12151a; border: 1px solid #2c333e; border-radius: 8px; padding: 10px 12px; }
+  .sumcard .v { font-size: 20px; font-weight: 600; }
+  .sumcard .k { color: #9fb0c3; font-size: 12px; }
+  .plan-summary { background: #12151a; border: 1px solid #2c333e; border-radius: 6px; padding: 8px 12px; margin-top: 10px; display: none; }
+  details { margin-top: 6px; }
+  details ul { margin: 6px 0 6px 18px; padding: 0; font-size: 12px; color: #ffb3b3; }
 </style>
 </head>
 <body>
@@ -46,12 +73,24 @@
   <button class="secondary" id="btnShutdown">Закрыть RawCon</button>
 </header>
 <main>
+  <!-- Global job panel: live progress + pause/resume/stop for every stage -->
+  <div class="card jobpanel">
+    <progress id="jobBar2" max="100" value="0"></progress>
+    <div class="muted" id="jobLabel2">Готово к работе.</div>
+    <div style="margin-top:8px">
+      <button class="secondary" data-job="pause" disabled>Пауза</button>
+      <button class="secondary" data-job="resume" disabled>Продолжить</button>
+      <button class="secondary" data-job="stop" disabled>Стоп</button>
+    </div>
+  </div>
+
   <!-- Stage 1 -->
   <section id="page-stage1">
     <div class="card">
       <div>
         <label>Диск:</label><select id="driveSelect"></select>
         <label style="margin-left:12px">Или путь:</label><input id="sourceInput" size="42" placeholder="D:\2026">
+        <button class="browse" id="btnBrowseSource">Выбрать…</button>
         <button id="btnScan">Сканировать</button>
       </div>
       <div id="camStats" style="margin-top:10px"></div>
@@ -62,6 +101,8 @@
       <div style="margin-top:6px">
         <button id="btnSelectAll" class="secondary">Выбрать все</button>
         <button id="btnSelectNone" class="secondary">Снять все</button>
+        <button id="btnCollapseAll" class="secondary">Свернуть все</button>
+        <button id="btnExpandAll" class="secondary">Развернуть все</button>
         <span id="selCounter" class="muted">Выбрано: —</span>
       </div>
       <div style="margin-top:10px">
@@ -71,13 +112,13 @@
       </div>
       <div style="margin-top:10px">
         <button id="btnConvert">Конвертировать выбранные RAW</button>
-        <button class="secondary" id="btnPause" disabled>Пауза</button>
-        <button class="secondary" id="btnResume" disabled>Продолжить</button>
-        <button class="secondary" id="btnStop" disabled>Стоп</button>
+        <button class="secondary" id="btnPause" data-job="pause" disabled>Пауза</button>
+        <button class="secondary" id="btnResume" data-job="resume" disabled>Продолжить</button>
+        <button class="secondary" id="btnStop" data-job="stop" disabled>Стоп</button>
       </div>
       <progress id="jobBar" max="100" value="0"></progress>
       <div class="muted" id="jobLabel">Готово к сканированию.</div>
-      <pre id="scanOut" class="hidden"></pre>
+      <div id="convertResult"></div>
     </div>
   </section>
 
@@ -87,15 +128,16 @@
       <div><label><input type="radio" name="orgMode" value="leave" checked> Оставить как есть</label></div>
       <div style="margin-top:6px"><label><input type="radio" name="orgMode" value="organize"> Навести порядок (Год/Месяц/Съёмка/Оригиналы + Img)</label></div>
       <div style="margin-top:10px"><label>Порог съёмки (мин):</label><input id="gapInput" type="number" value="90" min="5" max="720"></div>
-      <div style="margin-top:6px"><label>Целевая папка (по умолчанию — корень источника):</label><input id="orgTargetInput" size="40" placeholder=""></div>
+      <div style="margin-top:6px"><label>Целевая папка (по умолчанию — корень источника):</label><input id="orgTargetInput" size="40" placeholder=""><button class="browse" id="btnBrowseOrgTarget">Выбрать…</button></div>
       <div class="banner" id="pendingBanner"></div>
       <div style="margin-top:10px"><button id="btnPreview" class="secondary">Показать план (предпросмотр)</button></div>
-      <table id="planTable"><thead><tr><th>Год/Месяц/Съёмка</th><th>RAW</th><th>Img</th></tr></thead><tbody id="planBody"></tbody></table>
+      <div class="plan-summary" id="planSummary"></div>
+      <table id="planTable"><thead><tr><th>Папка (Год/Месяц/Съёмка)</th><th>Начало съёмки</th><th>RAW</th><th>Img</th></tr></thead><tbody id="planBody"></tbody></table>
       <div style="margin-top:10px">
         <button id="btnOrganize">Выполнить Стадию 2</button>
         <button class="secondary" id="btnResumeOrganize">Продолжить незавершённый перенос</button>
       </div>
-      <pre id="orgOut"></pre>
+      <div id="orgResult"></div>
     </div>
   </section>
 
@@ -104,23 +146,36 @@
     <div class="card">
       <div>
         <label>Целевая папка:</label><input id="targetInput" size="46" placeholder="E:\RawCon">
+        <button class="browse" id="btnBrowseTarget">Выбрать…</button>
       </div>
       <div style="margin-top:8px"><label><input type="checkbox" id="chkDeploy" checked> Скопировать rawcon.exe рядом с базой</label></div>
       <div style="margin-top:6px"><label><input type="checkbox" id="chkConvertMissing"> Доконвертировать неконвертированные RAW перед сборкой</label></div>
       <div style="margin-top:10px"><button id="btnAssemble">Собрать / обновить базу</button></div>
-      <pre id="asmOut"></pre>
+      <div id="asmResult"></div>
     </div>
   </section>
 
   <!-- Search -->
   <section id="page-search" class="hidden">
     <div class="card">
-      <label>База (папка узла):</label><input id="dbRootInput" size="30">
-      <label style="margin-left:10px">Камера:</label><select id="fltCamera"><option value="">Все</option></select>
-      <label style="margin-left:10px">Год:</label><input id="fltYear" size="5" placeholder="2026">
-      <label style="margin-left:10px">Месяц:</label><input id="fltMonth" size="3" placeholder="01">
-      <label style="margin-left:10px">Поиск:</label><input id="fltQ" size="18" placeholder="имя файла / SHOOT">
-      <button id="btnSearch">Найти</button>
+      <div class="sumgrid">
+        <div class="sumcard"><div class="v" id="sumSessions">—</div><div class="k">Съёмок</div></div>
+        <div class="sumcard"><div class="v" id="sumPhotos">—</div><div class="k">Кадров в базе</div></div>
+        <div class="sumcard"><div class="v" id="sumDerivGb">—</div><div class="k">Размер Img (ГБ)</div></div>
+        <div class="sumcard"><div class="v" id="sumVolumes">—</div><div class="k">Диски с оригиналами онлайн</div></div>
+      </div>
+      <div>
+        <label>База (папка узла):</label><input id="dbRootInput" size="30">
+        <button class="browse" id="btnBrowseDb">Выбрать…</button>
+      </div>
+      <div style="margin-top:10px">
+        <label>Камера:</label><select id="fltCamera"><option value="">Все</option></select>
+        <label style="margin-left:10px">Год:</label><select id="fltYear"><option value="">Все</option></select>
+        <label style="margin-left:10px">Месяц:</label><select id="fltMonth"><option value="">Все</option><option>01</option><option>02</option><option>03</option><option>04</option><option>05</option><option>06</option><option>07</option><option>08</option><option>09</option><option>10</option><option>11</option><option>12</option></select>
+        <label style="margin-left:10px">Поиск:</label><input id="fltQ" size="18" placeholder="имя файла / SHOOT">
+        <button id="btnSearch">Найти</button>
+        <button class="secondary" id="btnResetFilters">Сбросить</button>
+      </div>
       <div class="muted" id="searchInfo"></div>
     </div>
     <div class="grid">
@@ -132,11 +187,46 @@
     </div>
   </section>
 </main>
-<div id="modal"><img id="modalImg" alt=""></div>
+<div id="modal">
+  <div class="modal-box">
+    <img id="modalImg" alt="">
+    <div id="modalTitle"></div>
+    <div id="modalExif"></div>
+    <div>
+      <button id="modalPrev">← Назад</button>
+      <button id="modalNext">Вперёд →</button>
+      <button id="modalOpenOrig">Показать оригинал в Проводнике</button>
+      <button class="secondary" id="modalClose">Закрыть</button>
+    </div>
+  </div>
+</div>
 
 <script>
 const $ = id => document.getElementById(id);
 let state = { source: "", scan: null, dbRoot: "" };
+let treeNodes = [];        // {rel,parentRel,depth,expanded,cb,row,toggle}
+let renderedSeq = -1;      // job_seq of the last rendered job result
+let currentPhotos = [];    // photos of the open session (with derivatives)
+let modalIndex = 0;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function fmtDur(sec) {
+  if (sec == null || isNaN(sec)) return "";
+  const s = Math.round(sec);
+  const m = Math.floor(s / 60);
+  return m > 0 ? `${m} мин ${s % 60} с` : `${s} с`;
+}
+function baseName(p) { const parts = String(p || "").split(/[\\/]/); return parts[parts.length - 1] || String(p || ""); }
+function exifLine(p) {
+  const parts = [];
+  if (p.iso != null) parts.push(`ISO ${p.iso}`);
+  if (p.exposure_time) parts.push(`${p.exposure_time}`);
+  if (p.f_number != null) parts.push(`f/${String(parseFloat(Number(p.f_number).toFixed(2)))}`);
+  if (p.lens_model) parts.push(`${p.lens_model}`);
+  return parts.join(" · ");
+}
 
 function showTab(name) {
   ["stage1","stage2","stage3","search"].forEach(t => {
@@ -144,6 +234,7 @@ function showTab(name) {
   });
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
   if (name === "stage2") refreshPending();
+  if (name === "stage3") autofillStage3Target();
   if (name === "search") doSearch();
 }
 document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => showTab(b.dataset.tab)));
@@ -157,6 +248,24 @@ function postJson(path, obj) {
   return api(path, { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(obj) });
 }
 
+// --- native folder picker ---
+async function browseInto(inputId, title) {
+  const r = await postJson("/api/browse-folder", { title });
+  if (r.path) {
+    $(inputId).value = r.path;
+    $(inputId).dispatchEvent(new Event("change", { bubbles: true }));
+  } else if (r.error) {
+    alert(r.error);
+  }
+}
+$("btnBrowseSource").addEventListener("click", () => browseInto("sourceInput", "Выберите папку с фотографиями"));
+$("btnBrowseOrgTarget").addEventListener("click", () => browseInto("orgTargetInput", "Выберите целевую папку для Стадии 2"));
+$("btnBrowseTarget").addEventListener("click", () => browseInto("targetInput", "Выберите папку портативной базы"));
+$("btnBrowseDb").addEventListener("click", async () => {
+  await browseInto("dbRootInput", "Выберите папку узла базы");
+  doSearch();
+});
+
 // --- startup logic ---
 async function init() {
   const st = await api("/api/state");
@@ -164,6 +273,7 @@ async function init() {
   $("dbRootInput").value = state.dbRoot;
   if (st.has_sessions) showTab("search"); else showTab("stage1");
   loadDrives();
+  refreshArchiveSummary();
   setInterval(pollJob, 600);
 }
 async function loadDrives() {
@@ -180,104 +290,277 @@ async function loadDrives() {
 }
 $("driveSelect").addEventListener("change", e => { $("sourceInput").value = e.target.value; });
 
-// --- job polling ---
+// --- job polling (all stages) ---
+const KIND_LABELS = { scan: "Сканирование", convert: "Конвертация", organize: "Наведение порядка", assemble: "Сборка базы" };
 function setJobButtons(running) {
   $("btnScan").disabled = running;
   $("btnConvert").disabled = running;
-  $("btnPause").disabled = !running;
-  $("btnResume").disabled = !running;
-  $("btnStop").disabled = !running;
   $("btnOrganize").disabled = running;
   $("btnResumeOrganize").disabled = running;
   $("btnAssemble").disabled = running;
+  document.querySelectorAll("[data-job]").forEach(b => { b.disabled = !running; });
+}
+function jobLabelText(j) {
+  const pct = j.total > 0 ? Math.round(100 * (j.done || 0) / j.total) : 0;
+  const parts = [`${KIND_LABELS[j.kind] || j.kind || "Задача"}: ${j.status}`];
+  if (j.total > 0) {
+    parts.push(`готово ${j.done || 0}/${j.total} (${pct}%)`);
+    if (j.kind === "convert") parts.push(`сконвертировано ${j.converted || 0}`);
+  }
+  if (j.skipped_done) parts.push(`пропущено ${j.skipped_done}`);
+  if (j.errors) parts.push(`ошибок ${j.errors}`);
+  if (j.low_res_previews) parts.push(`low-res превью: ${j.low_res_previews}`);
+  if (j.elapsed_sec != null) parts.push(`время ${fmtDur(j.elapsed_sec)}`);
+  if (j.fps) parts.push(`${j.fps.toFixed(1)} кадр/с`);
+  if (j.eta_sec != null && j.status === "running") parts.push(`осталось ~${fmtDur(j.eta_sec)}`);
+  if (j.current) parts.push(baseName(j.current));
+  if (j.error) parts.push(`ошибка: ${j.error}`);
+  return parts.join(" · ");
 }
 async function pollJob() {
   const j = await api("/api/job/status");
   const running = j.status === "running";
   setJobButtons(running);
-  if (j.kind === "scan" || j.kind === "convert") {
-    const pct = j.total > 0 ? Math.round(100 * j.done / j.total) : 0;
-    $("jobBar").value = pct;
-    $("jobLabel").textContent =
-      `${j.status}: готово ${j.converted ?? j.done}/${j.total} · пропущено ${j.skipped_done || 0} · ошибок ${j.errors || 0}` +
-      (j.low_res_previews ? ` · low-res превью: ${j.low_res_previews}` : "") +
-      (j.current ? ` · ${j.current}` : "");
-    if (!running && j.result && j.kind === "scan") renderScan(j.result);
-    if (!running && j.result && j.kind === "convert") {
-      const r = j.result;
-      $("scanOut").classList.remove("hidden");
-      $("scanOut").textContent = `Конвертация: готово ${r.converted}, пропущено ${r.skipped_done}, ошибок ${r.errors}, low-res превью ${r.low_res_previews || 0}, внешний декодер: ${r.external_decoder_used}`;
+  const pct = j.total > 0 ? Math.round(100 * (j.done || 0) / j.total) : 0;
+  let label = jobLabelText(j);
+  $("jobBar2").value = pct;
+  $("jobLabel2").textContent = label;
+  $("jobBar").value = pct;
+  $("jobLabel").textContent = label;
+  if (j.kind === "scan") {
+    if (running && (j.phase === "inventory" || !j.total)) {
+      // Unknown total yet: indeterminate (animated) progress bar.
+      $("jobBar").removeAttribute("value");
+      $("jobBar2").removeAttribute("value");
+      label = `Фаза 1/2 — инвентаризация папок: найдено ${j.done || 0} файлов…` + (j.current ? ` · ${j.current}` : "");
+    } else if (running && j.phase === "exif" && j.total > 0) {
+      $("jobBar").value = pct;
+      $("jobBar2").value = pct;
+      label = `Фаза 2/2 — чтение EXIF: ${j.done || 0}/${j.total} (${pct}%)`
+        + (j.fps ? ` · ${j.fps.toFixed(1)} файл/с` : "")
+        + (j.eta_sec > 0 ? ` · осталось ~${Math.round(j.eta_sec)} с` : "")
+        + (j.current ? ` · ${baseName(j.current)}` : "");
+    } else if (!running) {
+      const finalVal = j.status === "idle" ? 0 : 100;
+      $("jobBar").value = finalVal;
+      $("jobBar2").value = finalVal;
     }
-  } else if (j.kind === "organize" || j.kind === "assemble") {
-    if (!running && j.result) {
-      if (j.kind === "organize") { $("orgOut").textContent = JSON.stringify(j.result, null, 2); refreshPending(); }
-      if (j.kind === "assemble") {
-        $("asmOut").textContent = JSON.stringify(j.result, null, 2);
-        if (j.result.target_root) { state.dbRoot = j.result.target_root; $("dbRootInput").value = state.dbRoot; }
-      }
+    $("jobLabel").textContent = label;
+    $("jobLabel2").textContent = label;
+  }
+  if (running && j.kind === "scan" && j.partial_tree && !state.partialTreeRendered) {
+    // Tree from inventory (Phase 1) is already available — show it now.
+    renderRawTree(j.partial_tree);
+    state.partialTreeRendered = true;
+  }
+  if (!running && j.job_seq != null && j.job_seq !== renderedSeq && (j.result || j.error)) {
+    renderedSeq = j.job_seq;
+    if (j.result) {
+      if (j.kind === "scan") renderScan(j.result);
+      else if (j.kind === "convert") renderConvertResult(j.result);
+      else if (j.kind === "organize") { renderOrganizeResult(j.result); refreshPending(); }
+      else if (j.kind === "assemble") renderAssembleResult(j.result);
+    } else if (j.error) {
+      const box = j.kind === "organize" ? $("orgResult") : j.kind === "assemble" ? $("asmResult") : $("convertResult");
+      box.innerHTML = `<div class="result-card"><h3>Ошибка</h3><div>${esc(j.error)}</div></div>`;
     }
   }
 }
-$("btnPause").addEventListener("click", () => postJson("/api/job/pause", {}));
-$("btnResume").addEventListener("click", () => postJson("/api/job/resume", {}));
-$("btnStop").addEventListener("click", () => postJson("/api/job/stop", {}));
+document.querySelectorAll('[data-job="pause"]').forEach(b => b.addEventListener("click", () => postJson("/api/job/pause", {})));
+document.querySelectorAll('[data-job="resume"]').forEach(b => b.addEventListener("click", () => postJson("/api/job/resume", {})));
+document.querySelectorAll('[data-job="stop"]').forEach(b => b.addEventListener("click", () => postJson("/api/job/stop", {})));
 $("btnShutdown").addEventListener("click", async () => { await postJson("/api/shutdown", {}); document.body.innerHTML = "<p style='padding:24px'>RawCon остановлен. Окно можно закрывать.</p>"; });
 
-// --- stage 1 ---
+// --- result cards ---
+function statCard(title, rows, errors) {
+  const cells = rows.map(([k, v]) =>
+    `<div class="statcell"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join("");
+  let errHtml = "";
+  if (errors && errors.length) {
+    errHtml = `<details><summary>Ошибки (${errors.length})</summary><ul>${errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></details>`;
+  }
+  return `<div class="result-card"><h3>${esc(title)}</h3><div class="statgrid">${cells}</div>${errHtml}</div>`;
+}
+function renderConvertResult(r) {
+  const rows = [
+    ["Сконвертировано", r.converted ?? 0],
+    ["Пропущено (уже готово)", r.skipped_done ?? 0],
+    ["Low-res превью (<2000px)", r.low_res_previews ?? 0],
+    ["Ошибок", r.errors ?? 0],
+  ];
+  if (r.stopped) rows.push(["Остановлено", "да"]);
+  const box = $("convertResult");
+  box.innerHTML = statCard("Конвертация завершена", rows, r.error_messages);
+  const btn = document.createElement("button");
+  btn.textContent = "Дальше: Навести порядок →";
+  btn.addEventListener("click", () => showTab("stage2"));
+  box.firstElementChild.appendChild(btn);
+}
+function renderOrganizeResult(r) {
+  const rows = [
+    ["Перенесено файлов", r.moved ?? 0],
+    ["Уже на месте", r.already_moved ?? 0],
+    ["Удалено пустых папок", r.removed_empty_dirs ?? 0],
+    ["Ошибок", r.errors ?? 0],
+  ];
+  if (r.stopped) rows.push(["Остановлено", "да"]);
+  if (r.error) rows.push(["Ошибка", r.error]);
+  const box = $("orgResult");
+  box.innerHTML = statCard("Стадия 2 завершена", rows, null);
+  const btn = document.createElement("button");
+  btn.textContent = "Дальше: В портативную базу →";
+  btn.addEventListener("click", () => showTab("stage3"));
+  box.firstElementChild.appendChild(btn);
+}
+function renderAssembleResult(r) {
+  const rows = [
+    ["Новых фото", r.photos_new ?? 0],
+    ["Скопировано Img", r.derivatives_copied ?? 0],
+    ["Уже в базе", r.derivatives_registered_existing ?? 0],
+    ["RawCon.exe скопирован", r.deployed_portable ? "Да" : "Нет"],
+  ];
+  if (r.stopped) rows.push(["Остановлено", "да"]);
+  const box = $("asmResult");
+  box.innerHTML = statCard("Сборка базы завершена", rows, r.error_messages);
+  const btn = document.createElement("button");
+  btn.textContent = "Открыть архив и поиск →";
+  btn.addEventListener("click", () => showTab("search"));
+  box.firstElementChild.appendChild(btn);
+  if (r.target_root) { state.dbRoot = r.target_root; $("dbRootInput").value = state.dbRoot; }
+}
+
+// --- stage 1: scan + hierarchical tree ---
 $("btnScan").addEventListener("click", async () => {
   const source = $("sourceInput").value.trim();
   if (!source) return;
   state.source = source;
+  state.partialTreeRendered = false;
   await postJson("/api/scan", { source });
 });
+function relIsUnder(rel, ancestor) {
+  if (ancestor === ".") return true;
+  return rel === ancestor || rel.startsWith(ancestor.replace(/\/?$/, "") + "/");
+}
+function nodeByRel(rel) { return treeNodes.find(n => n.rel === rel); }
+function applyTreeVisibility() {
+  treeNodes.forEach(n => {
+    let visible = true;
+    let p = n.parentRel ? nodeByRel(n.parentRel) : null;
+    while (p) {
+      if (!p.expanded) { visible = false; break; }
+      p = p.parentRel ? nodeByRel(p.parentRel) : null;
+    }
+    n.row.classList.toggle("hidden", !visible);
+    if (n.toggle) n.toggle.textContent = n.expanded ? "▾" : "▸";
+  });
+}
+function refreshAncestors(node) {
+  let p = node.parentRel ? nodeByRel(node.parentRel) : null;
+  while (p) {
+    const kids = treeNodes.filter(n => n.parentRel === p.rel);
+    const allChecked = kids.length > 0 && kids.every(k => k.cb.checked && !k.cb.indeterminate);
+    const anyChecked = kids.some(k => k.cb.checked || k.cb.indeterminate);
+    p.cb.checked = allChecked;
+    p.cb.indeterminate = !allChecked && anyChecked;
+    p = p.parentRel ? nodeByRel(p.parentRel) : null;
+  }
+}
+function setDescendants(node, checked) {
+  treeNodes.forEach(n => {
+    if (n !== node && relIsUnder(n.rel, node.rel) && n.rel !== node.rel) {
+      n.cb.checked = checked;
+      n.cb.indeterminate = false;
+    }
+  });
+}
 function renderScan(r) {
   state.scan = r;
   const rows = (r.cameras || []).map(c =>
-    `<tr><td>${c.make || "?"} ${c.model || ""}</td><td>${c.shoots_estimate}</td><td>${c.counts.ARW}</td><td>${c.counts.CR2}</td><td>${c.counts.OTHER_RAW}</td><td>${c.counts.JPG}</td></tr>`).join("");
+    `<tr><td>${esc(c.make || "?")} ${esc(c.model || "")}</td><td>${esc(c.shoots_estimate)}</td><td>${esc(c.counts.ARW)}</td><td>${esc(c.counts.CR2)}</td><td>${esc(c.counts.OTHER_RAW)}</td><td>${esc(c.counts.JPG)}</td></tr>`).join("");
   $("camStats").innerHTML = `<table><thead><tr><th>Камера</th><th>Съёмок (оценка)</th><th>ARW</th><th>CR2</th><th>Другие RAW</th><th>JPG (EXIF)</th></tr></thead><tbody>${rows}</tbody></table>
-    <div class="muted">Файлов: ${r.files} · отклонено JPG без EXIF: ${r.rejected_jpgs} · ошибок доступа: ${r.access_errors}</div>`;
+    <div class="muted">Файлов: ${esc(r.files)} · отклонено JPG без EXIF: ${esc(r.rejected_jpgs)} · ошибок доступа: ${esc(r.access_errors)}</div>`;
+  $("convertResult").innerHTML = "";
+  renderRawTree(r.raw_tree);
+}
+function renderRawTree(tree) {
+  treeNodes = [];
   const tb = $("treeBody");
   tb.innerHTML = "";
-  function addNode(parent, node) {
+  function addNode(node, parentRel, depth) {
+    const kids = node.children || [];
     const tr = document.createElement("tr");
     const cb = document.createElement("input"); cb.type = "checkbox"; cb.dataset.rel = node.rel_path;
     const td0 = document.createElement("td"); td0.appendChild(cb); tr.appendChild(td0);
-    [node.rel_path, node.own_raw_count, node.recursive_raw_count, (node.recursive_raw_bytes/1048576).toFixed(1)].forEach(v => {
+    const tdName = document.createElement("td");
+    let toggle = null;
+    if (kids.length) {
+      toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "tree-toggle";
+      toggle.textContent = "▾";
+      toggle.addEventListener("click", () => {
+        const rec = nodeByRel(node.rel_path);
+        rec.expanded = !rec.expanded;
+        applyTreeVisibility();
+      });
+      tdName.appendChild(toggle);
+    } else {
+      const sp = document.createElement("span");
+      sp.style.display = "inline-block"; sp.style.width = "18px";
+      tdName.appendChild(sp);
+    }
+    const nameSpan = document.createElement("span");
+    nameSpan.style.paddingLeft = (depth * 18) + "px";
+    nameSpan.textContent = node.rel_path;
+    tdName.appendChild(nameSpan);
+    tr.appendChild(tdName);
+    [node.own_raw_count, node.recursive_raw_count, (node.recursive_raw_bytes / 1048576).toFixed(1)].forEach(v => {
       const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
     });
     tb.appendChild(tr);
-    (node.children || []).forEach(ch => addNode(tr, ch));
+    treeNodes.push({ rel: node.rel_path, parentRel, depth, expanded: true, cb, row: tr, toggle });
+    kids.forEach(ch => addNode(ch, node.rel_path, depth + 1));
   }
-  if (r.raw_tree) {
+  if (tree) {
     // Root is included when it holds RAW directly or has no children (server flag via counts).
-    if (r.raw_tree.own_raw_count > 0 || !(r.raw_tree.children || []).length) addNode(null, r.raw_tree);
-    else (r.raw_tree.children || []).forEach(ch => addNode(null, ch));
+    if (tree.own_raw_count > 0 || !(tree.children || []).length) addNode(tree, null, 0);
+    else (tree.children || []).forEach(ch => addNode(ch, null, 0));
   }
+  applyTreeVisibility();
   updateSelCounter();
 }
 function updateSelCounter() {
-  const checked = [...document.querySelectorAll("#treeBody input[type=checkbox]:checked")].map(c => c.dataset.rel);
+  const checked = treeNodes.filter(n => n.cb.checked).map(n => n.rel);
   const rf = (state.scan && state.scan.raw_files) || [];
-  const sel = rf.filter(f => checked.some(c => c === "." || f.rel_path === c || f.rel_path.startsWith(c.replace(/\/?$/, "") + "/")));
+  const sel = rf.filter(f => checked.some(c => relIsUnder(f.rel_path, c)));
   const gb = sel.reduce((a, f) => a + (f.size || 0), 0) / 1073741824;
-  $("selCounter").textContent = `Выбрано: ${sel.length} файлов · ${gb.toFixed(2)} ГБ`;
+  $("selCounter").textContent = `Выбрано: ${sel.length} RAW · ${gb.toFixed(2)} ГБ`;
 }
 $("treeBody").addEventListener("change", (e) => {
   const cb = e.target;
   if (cb.type !== "checkbox") return;
-  const prefix = cb.dataset.rel.replace(/\/?$/, "") + "/";
-  document.querySelectorAll("#treeBody input[type=checkbox]").forEach(o => {
-    if (o !== cb && o.dataset.rel.startsWith(prefix)) o.checked = cb.checked;
-  });
+  const node = nodeByRel(cb.dataset.rel);
+  if (!node) return;
+  cb.indeterminate = false;
+  setDescendants(node, cb.checked);
+  refreshAncestors(node);
   updateSelCounter();
 });
 $("btnSelectAll").addEventListener("click", () => {
-  document.querySelectorAll("#treeBody input[type=checkbox]").forEach(o => o.checked = true);
+  treeNodes.forEach(n => { n.cb.checked = true; n.cb.indeterminate = false; });
   updateSelCounter();
 });
 $("btnSelectNone").addEventListener("click", () => {
-  document.querySelectorAll("#treeBody input[type=checkbox]").forEach(o => o.checked = false);
+  treeNodes.forEach(n => { n.cb.checked = false; n.cb.indeterminate = false; });
   updateSelCounter();
+});
+$("btnCollapseAll").addEventListener("click", () => {
+  treeNodes.forEach(n => { if (n.toggle) n.expanded = false; });
+  applyTreeVisibility();
+});
+$("btnExpandAll").addEventListener("click", () => {
+  treeNodes.forEach(n => { n.expanded = true; });
+  applyTreeVisibility();
 });
 $("btnConvert").addEventListener("click", async () => {
   const checked = [...document.querySelectorAll("#treeBody input[type=checkbox]:checked")].map(c => c.dataset.rel);
@@ -329,22 +612,34 @@ $("btnPreview").addEventListener("click", async () => {
     gap_minutes: parseInt($("gapInput").value || "90", 10),
   });
   if (r.error) { alert(r.error); return; }
+  const items = r.items || [];
+  const rawTotal = items.filter(i => i.kind === "raw").length;
+  const imgTotal = items.filter(i => i.kind === "img" || i.kind === "jpg").length;
+  const summary = $("planSummary");
+  summary.style.display = "block";
+  summary.textContent = `Будет создано ${(r.shoots || []).length} съёмок · ${rawTotal} RAW и ${imgTotal} Img`;
   const tb = $("planBody");
   tb.innerHTML = "";
   (r.shoots || []).forEach(s => {
     const needle = s.rel_dir.split("/").pop();
-    const items = (r.items || []).filter(i => i.dst.includes(needle));
+    const its = items.filter(i => i.dst.includes(needle));
     const tr = document.createElement("tr");
-    [s.rel_dir, items.filter(i => i.kind === "raw").length,
-     items.filter(i => i.kind === "img" || i.kind === "jpg").length].forEach(v => {
+    [s.rel_dir, s.started_at || "—", its.filter(i => i.kind === "raw").length,
+     its.filter(i => i.kind === "img" || i.kind === "jpg").length].forEach(v => {
       const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
     });
     tb.appendChild(tr);
   });
-  if (!(r.shoots || []).length) tb.innerHTML = "<tr><td colspan='3'>План пуст</td></tr>";
+  if (!(r.shoots || []).length) tb.innerHTML = "<tr><td colspan='4'>План пуст</td></tr>";
 });
 
 // --- stage 3 ---
+function autofillStage3Target() {
+  if ($("targetInput").value.trim()) return;
+  const src = state.source || $("sourceInput").value.trim();
+  const m = src.match(/^([A-Za-z]:\\)/);
+  if (m) $("targetInput").value = m[1] + "RawCon";
+}
 $("btnAssemble").addEventListener("click", async () => {
   await postJson("/api/assemble", {
     source: state.source || $("sourceInput").value.trim(),
@@ -356,46 +651,118 @@ $("btnAssemble").addEventListener("click", async () => {
   });
 });
 
-// --- search ---
+// --- search / archive ---
 function dbParam() { return encodeURIComponent($("dbRootInput").value.trim()); }
+async function refreshArchiveSummary() {
+  const root = $("dbRootInput").value.trim();
+  const st = await api("/api/state?db_root=" + encodeURIComponent(root));
+  if (!st.has_db) {
+    $("sumSessions").textContent = "—";
+    $("sumPhotos").textContent = "—";
+    $("sumDerivGb").textContent = "—";
+    $("sumVolumes").textContent = "—";
+    return;
+  }
+  $("sumSessions").textContent = st.sessions_count ?? 0;
+  $("sumPhotos").textContent = st.photos_count ?? 0;
+  $("sumDerivGb").textContent = ((st.derivatives_bytes || 0) / 1073741824).toFixed(2);
+  $("sumVolumes").textContent = `${st.volumes_online ?? 0}/${st.volumes_total ?? 0} онлайн`;
+}
+function fillSelect(sel, values) {
+  const cur = sel.value;
+  sel.innerHTML = "<option value=\"\">Все</option>";
+  (values || []).forEach(v => {
+    const o = document.createElement("option"); o.value = v; o.textContent = v; sel.appendChild(o);
+  });
+  sel.value = cur;
+}
 async function doSearch() {
   const params = new URLSearchParams({
     db_root: $("dbRootInput").value.trim(),
-    camera: $("fltCamera").value, year: $("fltYear").value.trim(),
-    month: $("fltMonth").value.trim(), q: $("fltQ").value.trim(),
+    camera: $("fltCamera").value, year: $("fltYear").value,
+    month: $("fltMonth").value, q: $("fltQ").value.trim(),
   });
   const r = await api("/api/search?" + params.toString());
-  const sel = $("fltCamera");
-  const cur = sel.value;
-  sel.innerHTML = "<option value=\"\">Все</option>";
-  (r.cameras || []).forEach(c => {
-    const o = document.createElement("option"); o.value = c; o.textContent = c; sel.appendChild(o);
-  });
-  sel.value = cur;
-  $("sessList").innerHTML = "";
+  fillSelect($("fltCamera"), r.cameras || []);
+  fillSelect($("fltYear"), r.years || []);
+  refreshArchiveSummary();
+  const list = $("sessList");
+  list.innerHTML = "";
   (r.sessions || []).forEach(s => {
     const d = document.createElement("div");
     d.className = "sess";
-    d.textContent = `${s.session_id} · ${s.date_folder} · ${s.camera_model || "?"} · кадров ${s.photo_count} · ${s.completeness_status}`;
-    d.addEventListener("click", () => renderSession(s));
-    $("sessList").appendChild(d);
+    if (s.cover_photo_id) {
+      const img = document.createElement("img");
+      img.className = "cover";
+      img.src = "/api/image?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(s.cover_photo_id);
+      d.appendChild(img);
+    }
+    const body = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "stitle";
+    const date = (s.started_at || "").slice(0, 10) || s.date_folder || "";
+    title.textContent = `${date} ${s.camera_model || "?"}`.trim();
+    const badge = document.createElement("span");
+    const complete = s.completeness_status === "COMPLETE_FOR_SCANNED_SOURCES";
+    badge.className = "badge " + (complete ? "ok" : "partial");
+    badge.textContent = complete ? "Полная" : "Частичная";
+    title.appendChild(badge);
+    const sub = document.createElement("div");
+    sub.className = "ssub";
+    sub.textContent = `${s.photo_count} кадров · ${s.short_id}`;
+    body.appendChild(title);
+    body.appendChild(sub);
+    d.appendChild(body);
+    d.addEventListener("click", () => {
+      document.querySelectorAll(".sess").forEach(x => x.classList.remove("active"));
+      d.classList.add("active");
+      renderSession(s);
+    });
+    list.appendChild(d);
   });
   $("searchInfo").textContent = r.error ? ("Ошибка: " + r.error) : `Съёмок найдено: ${(r.sessions || []).length}`;
-  if ((r.sessions || []).length) renderSession(r.sessions[0]);
+  if ((r.sessions || []).length) {
+    const first = list.firstElementChild;
+    if (first) first.classList.add("active");
+    renderSession(r.sessions[0]);
+  }
 }
 $("btnSearch").addEventListener("click", doSearch);
+$("btnResetFilters").addEventListener("click", () => {
+  $("fltCamera").value = "";
+  $("fltYear").value = "";
+  $("fltMonth").value = "";
+  $("fltQ").value = "";
+  doSearch();
+});
+$("dbRootInput").addEventListener("change", doSearch);
 function renderSession(s) {
   $("sessTitle").textContent = `${s.session_id} · ${s.relative_dir}`;
+  currentPhotos = (s.photos || []).filter(p => p.derivative_path);
   const box = $("thumbs");
   box.innerHTML = "";
-  (s.photos || []).forEach(p => {
-    if (!p.derivative_path) return;
+  currentPhotos.forEach((p, i) => {
     const fig = document.createElement("figure");
     const img = document.createElement("img");
     img.src = "/api/image?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id);
-    img.addEventListener("click", () => { $("modalImg").src = img.src; $("modal").style.display = "flex"; });
+    img.addEventListener("click", () => openPhoto(i));
     const cap = document.createElement("figcaption");
-    cap.textContent = `${p.filename || p.photo_id} ${p.derivative_width ? "· " + p.derivative_width + "×" + p.derivative_height : ""}`;
+    const nameDiv = document.createElement("div");
+    nameDiv.textContent = p.filename || p.photo_id;
+    cap.appendChild(nameDiv);
+    if (p.derivative_width) {
+      const dimDiv = document.createElement("div");
+      dimDiv.className = "muted";
+      dimDiv.textContent = `${p.derivative_width}×${p.derivative_height}`;
+      cap.appendChild(dimDiv);
+    }
+    const exif = exifLine(p);
+    if (exif) {
+      const exifDiv = document.createElement("div");
+      exifDiv.className = "exif";
+      exifDiv.textContent = exif;
+      cap.appendChild(exifDiv);
+    }
     const btn = document.createElement("button");
     btn.textContent = "Открыть оригинал";
     btn.addEventListener("click", async () => {
@@ -407,7 +774,35 @@ function renderSession(s) {
   });
   if (!box.children.length) box.innerHTML = "<div class='muted'>Нет готовых Img для этой съёмки.</div>";
 }
-$("modal").addEventListener("click", () => { $("modal").style.display = "none"; });
+
+// --- lightbox ---
+function openPhoto(i) {
+  if (!currentPhotos.length) return;
+  modalIndex = ((i % currentPhotos.length) + currentPhotos.length) % currentPhotos.length;
+  const p = currentPhotos[modalIndex];
+  $("modalImg").src = "/api/image?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id);
+  $("modalTitle").textContent =
+    `${p.filename || p.photo_id} · Кадр ${modalIndex + 1} из ${currentPhotos.length}`;
+  $("modalExif").textContent = exifLine(p);
+  $("modal").style.display = "flex";
+}
+function closeModal() { $("modal").style.display = "none"; }
+$("modalPrev").addEventListener("click", () => openPhoto(modalIndex - 1));
+$("modalNext").addEventListener("click", () => openPhoto(modalIndex + 1));
+$("modalClose").addEventListener("click", closeModal);
+$("modalOpenOrig").addEventListener("click", async () => {
+  const p = currentPhotos[modalIndex];
+  if (!p) return;
+  const r = await postJson("/api/open-original", { photo_id: p.photo_id, db_root: $("dbRootInput").value.trim() });
+  if (r.error) alert(r.error);
+});
+$("modal").addEventListener("click", (e) => { if (e.target === $("modal")) closeModal(); });
+document.addEventListener("keydown", (e) => {
+  if ($("modal").style.display !== "flex") return;
+  if (e.key === "ArrowLeft") openPhoto(modalIndex - 1);
+  else if (e.key === "ArrowRight") openPhoto(modalIndex + 1);
+  else if (e.key === "Escape") closeModal();
+});
 
 init();
 </script>

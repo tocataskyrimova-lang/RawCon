@@ -170,21 +170,104 @@ fn mtime_ns_of(p: &Path) -> i128 {
 }
 
 #[derive(Clone, Default)]
-pub struct ScanOptions {
+pub struct ScanOptions<'a> {
     /// Keep organized `<shoot>/Img` dirs (Stage2/3 collection); Stage-1 light
     /// scan passes false and prunes every `img/` directory.
     pub include_organized_img: bool,
     /// Optional pause/stop/progress control (Web UI jobs).
     pub control: Option<crate::job::JobControl>,
+    /// Fired right after Phase 1 (inventory) with the RAW directory tree, so
+    /// the Web UI can show folders before EXIF reading (Phase 2) finishes.
+    pub on_tree_ready: Option<&'a dyn Fn(&DirNode)>,
 }
 
 pub fn scan_light(root: &Path, gap_minutes: i64) -> std::io::Result<ScanResult> {
     scan_light_with(root, gap_minutes, ScanOptions::default())
 }
 
-pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions) -> std::io::Result<ScanResult> {
+fn mtime_ns_from(t: SystemTime) -> i128 {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
+}
+
+/// One Phase-1 inventory candidate: stat identity only, no file opened yet.
+struct RawEntry {
+    path: PathBuf,
+    rel_path: String,
+    size: u64,
+    mtime_ns: i128,
+    ext: String,
+    is_raw: bool,
+}
+
+/// Build the RAW directory tree from a dir -> (count, bytes) map.
+fn build_raw_tree(own_map: &BTreeMap<String, (usize, u64)>) -> Option<DirNode> {
+    if own_map.is_empty() {
+        return None;
+    }
+    fn build(rel: &str, map: &BTreeMap<String, (usize, u64)>, prefix: &str) -> DirNode {
+        let (own_c, own_b) = map.get(rel).copied().unwrap_or((0, 0));
+        let mut children: Vec<DirNode> = Vec::new();
+        let child_prefix = if rel == "." {
+            "".to_string()
+        } else {
+            format!("{rel}/")
+        };
+        let _ = prefix;
+        let mut child_rels: Vec<String> = Vec::new();
+        for k in map.keys() {
+            if k == rel {
+                continue;
+            }
+            if let Some(rest) = k.strip_prefix(&child_prefix) {
+                if !rest.contains('/') {
+                    child_rels.push(k.clone());
+                }
+            }
+        }
+        child_rels.sort();
+        child_rels.dedup();
+        for cr in child_rels {
+            children.push(build(&cr, map, ""));
+        }
+        let mut node = DirNode {
+            rel_path: rel.to_string(),
+            own_raw_count: own_c,
+            own_raw_bytes: own_b,
+            recursive_raw_count: own_c,
+            recursive_raw_bytes: own_b,
+            children,
+        };
+        for ch in &node.children {
+            node.recursive_raw_count += ch.recursive_raw_count;
+            node.recursive_raw_bytes += ch.recursive_raw_bytes;
+        }
+        node
+    }
+    // Ensure every ancestor dir of an own-entry exists in the map.
+    let mut full: BTreeMap<String, (usize, u64)> = own_map.clone();
+    for rel in own_map.keys() {
+        if rel == "." {
+            continue;
+        }
+        let parts: Vec<&str> = rel.split('/').collect();
+        for i in 1..parts.len() {
+            full.entry(parts[..i].join("/")).or_insert((0, 0));
+        }
+        full.entry(".".to_string()).or_insert((0, 0));
+    }
+    Some(build(".", &full, ""))
+}
+
+pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> std::io::Result<ScanResult> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
     let root = strip_verbatim(&root.canonicalize()?);
     let excluded: HashSet<&str> = EXCLUDED_DIRS.iter().copied().collect();
+    let ScanOptions { include_organized_img, control, on_tree_ready } = opts;
     let mut result = ScanResult {
         source_root: root.clone(),
         files: Vec::new(),
@@ -194,22 +277,23 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions) -> std:
         cameras: Vec::new(),
         raw_tree: None,
     };
-    let mut cam_map: std::collections::HashMap<(String, String), CameraSummary> =
-        std::collections::HashMap::new();
-    let mut cam_times: std::collections::HashMap<(String, String), Vec<String>> =
-        std::collections::HashMap::new();
-    let mut own_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
 
-    let control = opts.control.clone();
+    // ---- Phase 1: inventory (no file is opened; stat from DirEntry only) ----
+    if let Some(c) = &control {
+        c.set_phase("inventory");
+        c.total.store(0, Ordering::Relaxed);
+        c.done.store(0, Ordering::Relaxed);
+    }
+    let mut candidates: Vec<RawEntry> = Vec::new();
     let walker = WalkDir::new(&root).follow_links(false);
-    for entry in walker.into_iter().filter_entry(|e| {
+    'walk: for entry in walker.into_iter().filter_entry(|e| {
         if e.depth() == 0 {
             return true;
         }
         if e.file_type().is_dir() {
             let name = e.file_name().to_string_lossy().to_lowercase();
             if SKIP_DIR_NAMES.contains(&name.as_str()) {
-                if name == "img" && opts.include_organized_img && is_organized_img_dir(e.path()) {
+                if name == "img" && include_organized_img && is_organized_img_dir(e.path()) {
                     return true;
                 }
                 return false;
@@ -233,17 +317,13 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions) -> std:
         if !entry.file_type().is_file() {
             continue;
         }
-        if let Some(c) = &control {
-            if c.is_stopped() {
-                break;
+        let md = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => {
+                result.access_errors += 1;
+                continue;
             }
-            c.wait_if_paused();
-            if c.is_stopped() {
-                break;
-            }
-            c.set_current(&entry.path().to_string_lossy());
-            c.bump_done();
-        }
+        };
         let path = entry.path().to_path_buf();
         let ext = path
             .extension()
@@ -254,44 +334,129 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions) -> std:
         if !is_raw && !is_raster {
             continue;
         }
-        let md = match std::fs::metadata(&path) {
-            Ok(m) => m,
-            Err(_) => {
-                result.access_errors += 1;
-                continue;
-            }
-        };
         let size = md.len();
         if is_raster && size < MIN_RASTER_BYTES {
             result.excluded += 1;
             continue;
         }
+        if let Some(c) = &control {
+            if c.is_stopped() {
+                break 'walk;
+            }
+            c.wait_if_paused();
+            if c.is_stopped() {
+                break 'walk;
+            }
+            c.set_current(&path.to_string_lossy());
+            c.bump_done(); // candidates found so far (total stays 0 => indeterminate UI)
+        }
         let rel_path = path
             .strip_prefix(&root)
             .map(|r| r.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.file_name().unwrap().to_string_lossy().to_string());
-        let meta = exif::extract_metadata(&path);
-        if is_raster && meta.make.is_none() && meta.model.is_none() {
-            result.rejected_jpgs += 1;
-            continue;
+        let mtime_ns = md.modified().map(mtime_ns_from).unwrap_or(0);
+        candidates.push(RawEntry { path, rel_path, size, mtime_ns, ext, is_raw });
+    }
+
+    // RAW tree needs no EXIF: build and publish it immediately after Phase 1.
+    let mut own_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    for cand in &candidates {
+        if cand.is_raw {
+            let dir_rel = Path::new(&cand.rel_path)
+                .parent()
+                .map(|p| {
+                    let s = p.to_string_lossy().replace('\\', "/");
+                    if s.is_empty() { ".".to_string() } else { s }
+                })
+                .unwrap_or_else(|| ".".to_string());
+            let e = own_map.entry(dir_rel).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += cand.size;
         }
-        let mtime_ns = mtime_ns_of(&path);
-        let lf = LightFile {
-            identity_key: stat_digest(&rel_path, size, mtime_ns),
-            photo_id: make_photo_id_from_stat(&rel_path, size, mtime_ns),
-            frame_number: extract_frame_number(&path.file_name().unwrap().to_string_lossy()),
-            path: path.clone(),
-            rel_path: rel_path.clone(),
-            size,
-            mtime_ns,
-            ext: ext.clone(),
-            kind: if is_raw { Kind::Raw } else { Kind::Jpg },
-            camera_make: meta.make.clone(),
-            camera_model: meta.model.clone(),
-            capture_time: meta.capture_time.clone(),
-            capture_source: meta.capture_source.clone(),
-            meta,
-        };
+    }
+    result.raw_tree = build_raw_tree(&own_map);
+    if let (Some(cb), Some(tree)) = (on_tree_ready, &result.raw_tree) {
+        cb(tree);
+    }
+
+    // ---- Phase 2: parallel EXIF reads (64 KiB heads, pool capped at 4) ----
+    if let Some(c) = &control {
+        c.set_phase("exif");
+        c.total.store(candidates.len(), Ordering::Relaxed);
+        c.done.store(0, Ordering::Relaxed);
+    }
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let collected: Arc<Mutex<Vec<LightFile>>> = Arc::new(Mutex::new(Vec::new()));
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(4)
+        .max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let control = control.clone();
+            let rejected = rejected.clone();
+            let next_idx = next_idx.clone();
+            let collected = collected.clone();
+            let candidates_ref = &candidates;
+            scope.spawn(move || loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= candidates_ref.len() {
+                    break;
+                }
+                if let Some(c) = &control {
+                    if c.is_stopped() {
+                        break;
+                    }
+                    c.wait_if_paused();
+                    if c.is_stopped() {
+                        break;
+                    }
+                }
+                let cand = &candidates_ref[idx];
+                if let Some(c) = &control {
+                    c.set_current(&cand.path.to_string_lossy());
+                }
+                let meta = exif::extract_metadata(&cand.path);
+                if !cand.is_raw && meta.make.is_none() && meta.model.is_none() {
+                    rejected.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let lf = LightFile {
+                        identity_key: stat_digest(&cand.rel_path, cand.size, cand.mtime_ns),
+                        photo_id: make_photo_id_from_stat(&cand.rel_path, cand.size, cand.mtime_ns),
+                        frame_number: extract_frame_number(&cand.path.file_name().unwrap().to_string_lossy()),
+                        path: cand.path.clone(),
+                        rel_path: cand.rel_path.clone(),
+                        size: cand.size,
+                        mtime_ns: cand.mtime_ns,
+                        ext: cand.ext.clone(),
+                        kind: if cand.is_raw { Kind::Raw } else { Kind::Jpg },
+                        camera_make: meta.make.clone(),
+                        camera_model: meta.model.clone(),
+                        capture_time: meta.capture_time.clone(),
+                        capture_source: meta.capture_source.clone(),
+                        meta,
+                    };
+                    collected.lock().unwrap().push(lf);
+                }
+                if let Some(c) = &control {
+                    c.bump_done();
+                }
+            });
+        }
+    });
+    result.rejected_jpgs = rejected.load(Ordering::Relaxed);
+    let mut files = collected.lock().unwrap().clone();
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    result.files = files;
+
+    // Camera aggregation over the (sorted) accepted files.
+    let mut cam_map: std::collections::HashMap<(String, String), CameraSummary> =
+        std::collections::HashMap::new();
+    let mut cam_times: std::collections::HashMap<(String, String), Vec<String>> =
+        std::collections::HashMap::new();
+    for lf in &result.files {
         let key = (
             lf.camera_make.clone().unwrap_or_default().trim().to_string(),
             lf.camera_model.clone().unwrap_or_default().trim().to_string(),
@@ -318,21 +483,7 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions) -> std:
                 cam_times.entry(key).or_default().push(ct.clone());
             }
         }
-        if is_raw {
-            let dir_rel = Path::new(&rel_path)
-                .parent()
-                .map(|p| {
-                    let s = p.to_string_lossy().replace('\\', "/");
-                    if s.is_empty() { ".".to_string() } else { s }
-                })
-                .unwrap_or_else(|| ".".to_string());
-            let e = own_map.entry(dir_rel).or_insert((0, 0));
-            e.0 += 1;
-            e.1 += size;
-        }
-        result.files.push(lf);
     }
-
     for (key, times) in &cam_times {
         if let Some(cs) = cam_map.get_mut(key) {
             let mut secs: Vec<i64> = times
@@ -360,78 +511,9 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions) -> std:
         tb.cmp(&ta).then(a.make.cmp(&b.make)).then(a.model.cmp(&b.model))
     });
     result.cameras = cameras;
-
-    if !own_map.is_empty() {
-        fn build(rel: &str, map: &BTreeMap<String, (usize, u64)>, prefix: &str) -> DirNode {
-            let (own_c, own_b) = map.get(rel).copied().unwrap_or((0, 0));
-            let mut children: Vec<DirNode> = Vec::new();
-            let child_prefix = if rel == "." {
-                "".to_string()
-            } else {
-                format!("{rel}/")
-            };
-            let _ = prefix;
-            let mut child_rels: Vec<String> = Vec::new();
-            for k in map.keys() {
-                if k == rel {
-                    continue;
-                }
-                if let Some(rest) = k.strip_prefix(&child_prefix) {
-                    if !rest.contains('/') {
-                        child_rels.push(k.clone());
-                    }
-                }
-            }
-            // also include intermediate ancestors that may have no own RAW
-            for k in map.keys() {
-                let mut parts: Vec<&str> = k.split('/').collect();
-                if k == "." {
-                    continue;
-                }
-                while parts.len() > 1 {
-                    parts.pop();
-                    let anc = parts.join("/");
-                    if anc != rel && (anc == "." || anc.starts_with(&child_prefix)) && !child_rels.iter().any(|c| Path::new(c).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default() == anc || c == &anc) {
-                        // handled by recursion through existing keys only;
-                        // ancestors without own entries are created below.
-                    }
-                }
-            }
-            child_rels.sort();
-            child_rels.dedup();
-            for cr in child_rels {
-                children.push(build(&cr, map, ""));
-            }
-            let mut node = DirNode {
-                rel_path: rel.to_string(),
-                own_raw_count: own_c,
-                own_raw_bytes: own_b,
-                recursive_raw_count: own_c,
-                recursive_raw_bytes: own_b,
-                children,
-            };
-            for ch in &node.children {
-                node.recursive_raw_count += ch.recursive_raw_count;
-                node.recursive_raw_bytes += ch.recursive_raw_bytes;
-            }
-            node
-        }
-        // Ensure every ancestor dir of an own-entry exists in the map.
-        let mut full: BTreeMap<String, (usize, u64)> = own_map.clone();
-        for rel in own_map.keys() {
-            if rel == "." {
-                continue;
-            }
-            let parts: Vec<&str> = rel.split('/').collect();
-            for i in 1..parts.len() {
-                full.entry(parts[..i].join("/")).or_insert((0, 0));
-            }
-            full.entry(".".to_string()).or_insert((0, 0));
-        }
-        result.raw_tree = Some(build(".", &full, ""));
-    }
     Ok(result)
 }
+
 
 pub fn tree_to_json(node: &DirNode) -> serde_json::Value {
     serde_json::json!({
@@ -454,5 +536,78 @@ mod tests {
         assert_eq!(extract_frame_number("IMG0042.jpg"), Some(42));
         assert_eq!(extract_frame_number("P1234567.CR2"), Some(4567));
         assert_eq!(extract_frame_number("notes.txt"), None);
+    }
+
+    #[test]
+    fn two_phase_scan_inventory_then_exif_with_early_tree() {
+        use std::io::Cursor;
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("rawcon-scan2ph-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("a");
+        std::fs::create_dir_all(&sub).unwrap();
+        // Fake RAW: inventory only needs the extension + stat.
+        std::fs::write(sub.join("DSC0001.ARW"), b"II*\x00\x08\x00\x00\x00").unwrap();
+        // Real raster with EXIF (>= MIN_RASTER_BYTES) so Phase 2 accepts it.
+        let img = image::RgbImage::from_fn(480, 320, |x, y| {
+            let h = (x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263))) ^ 0x9E3779B9;
+            image::Rgb([((h >> 16) & 0xFF) as u8, ((h >> 8) & 0xFF) as u8, (h & 0xFF) as u8])
+        });
+        let mut cur = Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 90);
+        enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+        let meta = crate::exif::Meta {
+            make: Some("Canon".into()),
+            model: Some("EOS R5".into()),
+            capture_time: Some("2026-01-15 10:00:00".into()),
+            ..Default::default()
+        };
+        std::fs::write(sub.join("DSC0002.jpg"), crate::exif::inject_into_jpeg(cur.into_inner(), &meta)).unwrap();
+
+        let control = crate::job::JobControl::new();
+        let seen: Arc<Mutex<Vec<(String, String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let ctrl_cb = control.clone();
+        let on_tree = move |tree: &DirNode| {
+            seen_cb.lock().unwrap().push((
+                ctrl_cb.phase_value(),
+                tree.rel_path.clone(),
+                tree.recursive_raw_count,
+            ));
+        };
+        let result = scan_light_with(
+            &dir,
+            90,
+            ScanOptions {
+                include_organized_img: false,
+                control: Some(control.clone()),
+                on_tree_ready: Some(&on_tree),
+            },
+        )
+        .expect("two-phase scan");
+
+        // Early tree fired exactly once, still in inventory phase, root "."
+        // with the single RAW counted recursively.
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "on_tree_ready must fire once: {seen:?}");
+        assert_eq!(seen[0].0, "inventory");
+        assert_eq!(seen[0].1, ".");
+        assert_eq!(seen[0].2, 1);
+
+        // Phase 2 ran to completion with an honest total.
+        assert_eq!(control.phase_value(), "exif");
+        assert_eq!(control.total.load(Ordering::Relaxed), 2);
+        assert_eq!(control.done.load(Ordering::Relaxed), 2);
+
+        // Both files accepted, deterministic rel_path order, Canon counted.
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.files[0].rel_path, "a/DSC0001.ARW");
+        assert_eq!(result.files[1].rel_path, "a/DSC0002.jpg");
+        assert_eq!(result.rejected_jpgs, 0);
+        assert!(result.cameras.iter().any(|c| c.make == "Canon" && c.jpg == 1));
+        assert_eq!(result.raw_tree.as_ref().unwrap().recursive_raw_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

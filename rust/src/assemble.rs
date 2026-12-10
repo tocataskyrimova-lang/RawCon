@@ -14,6 +14,7 @@ use crate::datetime;
 use crate::identity::{blake_hex_short, make_asset_id, make_frame_id, make_photo_id_from_stat, stat_digest};
 use crate::scanner::{Kind, LightFile, ScanOptions, is_organized_img_dir, scan_light_with};
 use crate::sessions::{AssocCand, associate};
+use crate::job::JobControl;
 use crate::volume::{inspect_path_volume, register_or_match};
 
 const SCHEMA_SQL: &str = r#"
@@ -418,6 +419,7 @@ pub fn assemble(
     deploy: bool,
     gap_minutes: i64,
     mut progress: Option<&mut dyn FnMut(usize, usize)>,
+    control: Option<JobControl>,
 ) -> Result<serde_json::Value, String> {
     let source_root = crate::scanner::strip_verbatim(
         &source_root.canonicalize().map_err(|e| e.to_string())?,
@@ -444,7 +446,7 @@ pub fn assemble(
     let scan = scan_light_with(
         &source_root,
         gap_minutes,
-        ScanOptions { include_organized_img: true, control: None },
+        ScanOptions { include_organized_img: true, control: control.clone(), on_tree_ready: None },
     )
     .map_err(|e| e.to_string())?;
 
@@ -459,7 +461,15 @@ pub fn assemble(
             .map(|f| f.path.clone())
             .collect();
         if !raws.is_empty() {
-            let _ = crate::convert::convert_files(&source_root, &raws, &spec, &journal, None);
+            // Forward live control so pause/stop/progress work during
+            // Stage-3 pre-conversion exactly like Stage 1.
+            let prog: Option<&mut dyn FnMut(usize, usize)> = match progress.as_deref_mut() {
+                Some(p) => Some(p),
+                None => None,
+            };
+            let _ = crate::convert::convert_files_ctrl(
+                &source_root, &raws, &spec, &journal, prog, control.clone(), false,
+            );
         }
     }
 
@@ -636,12 +646,30 @@ pub fn assemble(
     let tmp_root = target_root.join(".photon").join("tmp");
     std::fs::create_dir_all(&tmp_root).ok();
 
+    let mut stopped = false;
+    if let Some(c) = &control {
+        c.total.store(total_tasks, std::sync::atomic::Ordering::Relaxed);
+        c.done.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     for (done_idx, pid) in rep_order.iter().enumerate() {
+        if let Some(c) = &control {
+            if c.is_stopped() {
+                stopped = true;
+                break;
+            }
+            c.wait_if_paused();
+            if c.is_stopped() {
+                stopped = true;
+                break;
+            }
+            c.set_current(&format!("Img: {pid} ({}/{})", done_idx + 1, total_tasks));
+        }
         let c = rep.get(pid).unwrap().clone();
         // Paired RAW: author's JPG already represents the frame.
         if c.file.kind == Kind::Raw && paired_raws.contains(pid) {
             derivatives_skipped += 1;
             if let Some(p) = progress.as_deref_mut() {
+                if let Some(c) = &control { c.done.store(done_idx + 1, std::sync::atomic::Ordering::Relaxed); }
                 p(done_idx + 1, total_tasks);
             }
             continue;
@@ -661,6 +689,7 @@ pub fn assemble(
             } else {
                 derivatives_skipped += 1;
                 if let Some(p) = progress.as_deref_mut() {
+                    if let Some(c) = &control { c.done.store(done_idx + 1, std::sync::atomic::Ordering::Relaxed); }
                     p(done_idx + 1, total_tasks);
                 }
                 continue;
@@ -807,6 +836,7 @@ pub fn assemble(
             }
         }
         if let Some(p) = progress.as_deref_mut() {
+            if let Some(c) = &control { c.done.store(done_idx + 1, std::sync::atomic::Ordering::Relaxed); }
             p(done_idx + 1, total_tasks);
         }
     }
@@ -877,6 +907,7 @@ pub fn assemble(
         "sessions_extended": extended_sessions,
         "merge_proposals": merge_proposals,
         "deployed_portable": deployed,
+        "stopped": stopped || control.as_ref().map(|c| c.is_stopped()).unwrap_or(false),
     }))
 }
 
@@ -979,7 +1010,7 @@ mod tests {
         write_jpg_with_exif(&src.join("a").join("DSC0001.jpg"), "2026-01-15 10:00:00");
         write_jpg_with_exif(&src.join("a").join("DSC0002.jpg"), "2026-01-15 10:30:00");
 
-        let stats = assemble(&src, &target, "UNIVERSAL", false, false, 90, None).unwrap();
+        let stats = assemble(&src, &target, "UNIVERSAL", false, false, 90, None, None).unwrap();
         assert_eq!(stats["errors"], 0, "{stats}");
         assert_eq!(stats["photos_new"], 2, "{stats}");
         assert_eq!(stats["derivatives_copied"], 2, "{stats}");
@@ -994,7 +1025,7 @@ mod tests {
         drop(conn);
 
         // Second run: nothing copied, both derivatives already registered.
-        let stats2 = assemble(&src, &target, "UNIVERSAL", false, false, 90, None).unwrap();
+        let stats2 = assemble(&src, &target, "UNIVERSAL", false, false, 90, None, None).unwrap();
         assert_eq!(stats2["photos_new"], 0, "{stats2}");
         assert_eq!(stats2["derivatives_copied"], 0, "{stats2}");
         assert_eq!(stats2["derivatives_registered_existing"], 2, "{stats2}");

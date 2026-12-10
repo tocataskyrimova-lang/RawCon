@@ -9,6 +9,11 @@ pub struct JobControl {
     pub stop: Arc<AtomicBool>,
     pub done: Arc<AtomicUsize>,
     pub total: Arc<AtomicUsize>,
+    pub converted: Arc<AtomicUsize>,
+    pub skipped: Arc<AtomicUsize>,
+    pub errors: Arc<AtomicUsize>,
+    pub low_res: Arc<AtomicUsize>,
+    pub phase: Arc<Mutex<String>>, // "" | "inventory" | "exif" (two-phase scan)
     pub current: Arc<Mutex<String>>,
 }
 
@@ -34,6 +39,14 @@ impl JobControl {
         while self.paused.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
+    }
+    pub fn set_phase(&self, p: &str) {
+        if let Ok(mut g) = self.phase.lock() {
+            *g = p.to_string();
+        }
+    }
+    pub fn phase_value(&self) -> String {
+        self.phase.lock().map(|g| g.clone()).unwrap_or_default()
     }
     pub fn set_current(&self, s: &str) {
         if let Ok(mut g) = self.current.lock() {

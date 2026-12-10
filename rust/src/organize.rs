@@ -136,7 +136,7 @@ impl Organizer {
         let scan = scan_light_with(
             &self.source_root,
             self.gap_minutes,
-            ScanOptions { include_organized_img: true, control: None },
+            ScanOptions { include_organized_img: true, control: None, on_tree_ready: None },
         )
         .unwrap_or_else(|_| panic!("cannot scan {}", self.source_root.display()));
         let files: Vec<LightFile> = scan.files;
@@ -353,7 +353,11 @@ impl Organizer {
                 });
             }
         }
-        let total = self.journal.plan_stats(&pid).0;
+        let (total, already_done) = self.journal.plan_stats(&pid);
+        if let Some(c) = &control {
+            c.total.store(total as usize, std::sync::atomic::Ordering::Relaxed);
+            c.done.store(already_done as usize, std::sync::atomic::Ordering::Relaxed);
+        }
         let (mut moved, mut already, mut errors) = (0usize, 0usize, 0usize);
         for row in &rows {
             if let Some(l) = limit {
@@ -370,8 +374,6 @@ impl Organizer {
                     break;
                 }
                 c.set_current(&row.src_path);
-                c.total.store(total as usize, std::sync::atomic::Ordering::Relaxed);
-                c.bump_done();
             }
             let src = Path::new(&row.src_path);
             let dst = Path::new(&row.dst_path);
@@ -382,16 +384,19 @@ impl Organizer {
                 } else {
                     errors += 1;
                 }
+                if let Some(c) = &control { c.bump_done(); }
                 continue;
             }
             if src.canonicalize().ok() == dst.canonicalize().ok() {
                 let _ = self.journal.mark_moved(&pid, row.seq);
                 already += 1;
+                if let Some(c) = &control { c.bump_done(); }
                 continue;
             }
             if let Some(parent) = dst.parent() {
                 if let Err(_) = std::fs::create_dir_all(parent) {
                     errors += 1;
+                if let Some(c) = &control { c.bump_done(); }
                     continue;
                 }
             }
@@ -403,6 +408,7 @@ impl Organizer {
                 }
                 Err(_) => errors += 1,
             }
+                if let Some(c) = &control { c.bump_done(); }
         }
         let remaining = self.journal.plan_stats(&pid).1;
         let pending_remaining = self.journal.plan_stats(&pid).0 - remaining;
@@ -441,6 +447,7 @@ impl Organizer {
             "plan_id": pid, "moved": moved, "already_moved": already,
             "errors": errors, "pending_remaining": pending_remaining,
             "removed_empty_dirs": removed_empty_dirs,
+            "stopped": control.as_ref().map(|c| c.is_stopped()).unwrap_or(false),
         })
     }
 

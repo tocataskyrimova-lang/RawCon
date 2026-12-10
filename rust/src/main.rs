@@ -348,6 +348,7 @@ fn run(cmd: Cmd) -> i32 {
                 deploy,
                 gap_minutes,
                 Some(&mut prog),
+                None,
             ) {
                 Ok(v) => {
                     print_json(&v);

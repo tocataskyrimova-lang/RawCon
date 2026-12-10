@@ -38,10 +38,23 @@ enum Val {
 struct Tiff<'a> {
     data: &'a [u8],
     le: bool,
+    /// Set when a read targets bytes outside the supplied buffer (e.g. the
+    /// 64 KiB fast head) so callers can retry once with a larger buffer.
+    truncated: std::cell::Cell<bool>,
 }
 
 impl<'a> Tiff<'a> {
+    fn hit(&self, off: usize, len: usize) -> bool {
+        let ok = off.checked_add(len).map(|e| e <= self.data.len()).unwrap_or(false);
+        if !ok {
+            self.truncated.set(true);
+        }
+        ok
+    }
     fn u16(&self, off: usize) -> Option<u16> {
+        if !self.hit(off, 2) {
+            return None;
+        }
         let b = self.data.get(off..off + 2)?;
         Some(if self.le {
             u16::from_le_bytes([b[0], b[1]])
@@ -50,6 +63,9 @@ impl<'a> Tiff<'a> {
         })
     }
     fn u32(&self, off: usize) -> Option<u32> {
+        if !self.hit(off, 4) {
+            return None;
+        }
         let b = self.data.get(off..off + 4)?;
         Some(if self.le {
             u32::from_le_bytes([b[0], b[1], b[2], b[3]])
@@ -74,6 +90,8 @@ impl<'a> Tiff<'a> {
             };
             if tag == 0x8769 {
                 if let Some(v) = self.u32(e + 8) {
+                    // ExifIFD past the end of the buffer => truncated head.
+                    self.hit(v as usize, 2);
                     sub_ifds.push(v as usize);
                 }
                 continue;
@@ -82,11 +100,14 @@ impl<'a> Tiff<'a> {
                 // SubIFDs: LONG array of IFD offsets (inline when count == 1).
                 if cnt == 1 {
                     if let Some(v) = self.u32(e + 8) {
+                        self.hit(v as usize, 2);
                         sub_ifds.push(v as usize);
                     }
                 } else if let Some(base) = self.u32(e + 8) {
+                    self.hit(base as usize, cnt as usize * 4);
                     for k in 0..cnt as usize {
                         if let Some(v) = self.u32(base as usize + k * 4) {
+                            self.hit(v as usize, 2);
                             sub_ifds.push(v as usize);
                         }
                     }
@@ -109,6 +130,9 @@ impl<'a> Tiff<'a> {
                     None => continue,
                 }
             };
+            if !self.hit(voff, total) {
+                continue;
+            }
             let raw = match self.data.get(voff..voff + total) {
                 Some(r) => r,
                 None => continue,
@@ -302,6 +326,13 @@ fn read_head(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
 
 /// Parse metadata from a JPEG APP1 Exif segment or a direct TIFF header.
 pub fn parse_metadata_bytes(data: &[u8]) -> Option<Meta> {
+    parse_metadata_bytes_trunc(data).0
+}
+
+/// Like [`parse_metadata_bytes`], but also reports whether the buffer ran
+/// out before all referenced EXIF data could be read (`truncated`), so a
+/// caller holding only a short head buffer can retry with a bigger one.
+fn parse_metadata_bytes_trunc(data: &[u8]) -> (Option<Meta>, bool) {
     if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
         // JPEG: walk segments looking for APP1 "Exif\0\0"
         let mut i = 2usize;
@@ -314,42 +345,62 @@ pub fn parse_metadata_bytes(data: &[u8]) -> Option<Meta> {
                 break;
             }
             let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
-            if len < 2 || i + 2 + len > data.len() + 2 {
+            if len < 2 {
                 break;
+            }
+            if i + 2 + len > data.len() + 2 {
+                // Segment extends past the available buffer.
+                return (None, true);
             }
             let seg = data.get(i + 4..i + 2 + len).unwrap_or(&[]);
             if marker == 0xE1 && seg.len() >= 6 && &seg[..6] == b"Exif\0\0" {
-                return parse_tiff(&seg[6..]);
+                return parse_tiff_trunc(&seg[6..]);
             }
             i += 2 + len;
         }
-        return None;
+        return (None, false);
     }
-    parse_tiff(data)
+    parse_tiff_trunc(data)
 }
 
+#[allow(dead_code)] // convenience wrapper used by unit tests
 fn parse_tiff(data: &[u8]) -> Option<Meta> {
+    parse_tiff_trunc(data).0
+}
+
+fn parse_tiff_trunc(data: &[u8]) -> (Option<Meta>, bool) {
     if data.len() < 8 {
-        return None;
+        return (None, false);
     }
     let le = match &data[..2] {
         b"II" => true,
         b"MM" => false,
-        _ => return None,
+        _ => return (None, false),
     };
-    let t = Tiff { data, le };
-    if t.u16(2)? != 42 {
-        return None;
+    let t = Tiff { data, le, truncated: std::cell::Cell::new(false) };
+    if t.u16(2) != Some(42) {
+        return (None, t.truncated.get());
     }
-    Some(meta_from_tags(t.parse_ifds_with_next()))
+    let meta = meta_from_tags(t.parse_ifds_with_next());
+    (Some(meta), t.truncated.get())
 }
 
 /// Full metadata extraction with mtime capture-time fallback (as Python).
 pub fn extract_metadata(path: &Path) -> Meta {
     let mut meta = Meta::default();
-    if let Ok(head) = read_head(path, 1 << 20) {
-        if let Some(m) = parse_metadata_bytes(&head) {
+    // Fast path: 64 KiB head is enough for ~99% of files. A single retry
+    // with 1 MiB covers rare files whose EXIF offsets point past 64 KiB.
+    if let Ok(head) = read_head(path, 64 * 1024) {
+        let (m, truncated) = parse_metadata_bytes_trunc(&head);
+        if let Some(m) = m {
             meta = m;
+        }
+        if truncated {
+            if let Ok(big) = read_head(path, 1 << 20) {
+                if let Some(m) = parse_metadata_bytes(&big) {
+                    meta = m;
+                }
+            }
         }
     }
     if meta.capture_time.is_none() {
@@ -389,7 +440,7 @@ pub fn extract_embedded_jpeg(path: &Path) -> Option<Vec<u8>> {
         b"MM" => false,
         _ => return None,
     };
-    let t = Tiff { data: &head, le };
+    let t = Tiff { data: &head, le, truncated: std::cell::Cell::new(false) };
 
     // Collect candidate range groups per IFD.
     let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
@@ -805,6 +856,67 @@ mod tests {
         std::fs::write(&path, &b).unwrap();
         let got = extract_embedded_jpeg(&path).expect("embedded jpeg");
         assert_eq!(got, big);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exif_ifd_beyond_64k_triggers_fallback() {
+        // TIFF (direct, not JPEG-wrapped) where ExifIFD lives past 64 KiB:
+        // IFD0 { Make="Canon", ExifIFD -> 70000 }, ExifIFD { ISO=400,
+        // DateTimeOriginal="2026:01:15 10:00:00" }. The 64 KiB fast head
+        // must report truncated and miss ISO; extract_metadata must fall
+        // back to the 1 MiB read and recover everything.
+        const EXIF_OFF: usize = 70_000;
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"II");
+        b.extend_from_slice(&42u16.to_le_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 at 8: 2 entries, external Make string right after the IFD.
+        let ifd0_end = 8 + 2 + 2 * 12 + 4; // 38
+        b.extend_from_slice(&2u16.to_le_bytes());
+        let entry = |tag: u16, typ: u16, count: u32, val: u32, buf: &mut Vec<u8>| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        entry(0x010F, 2, 6, ifd0_end as u32, &mut b); // Make -> @38
+        entry(0x8769, 4, 1, EXIF_OFF as u32, &mut b); // ExifIFD -> @70000
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(b"Canon\0");
+        assert_eq!(b.len(), ifd0_end + 6);
+        b.resize(EXIF_OFF, 0);
+        // ExifIFD: ISO (SHORT inline) + DateTimeOriginal (external string).
+        let dto_off = EXIF_OFF + 2 + 2 * 12 + 4;
+        b.extend_from_slice(&2u16.to_le_bytes());
+        entry(0x8827, 3, 1, 400, &mut b);
+        entry(0x9003, 2, 20, dto_off as u32, &mut b);
+        b.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(b.len(), dto_off);
+        b.extend_from_slice(b"2026:01:15 10:00:00\0");
+        assert_eq!(b.len(), dto_off + 20);
+
+        // Fast 64 KiB head: truncated, ISO/DateTimeOriginal unreachable.
+        let head = &b[..64 * 1024];
+        let (fast, truncated) = parse_metadata_bytes_trunc(head);
+        assert!(truncated, "64 KiB head must report truncation");
+        let fast = fast.expect("IFD0 Make still parses");
+        assert_eq!(fast.make.as_deref(), Some("Canon"));
+        assert_eq!(fast.iso, None);
+
+        // Full-buffer parse and the file-level fallback both recover EXIF.
+        let (full, full_trunc) = parse_metadata_bytes_trunc(&b);
+        assert!(!full_trunc);
+        assert_eq!(full.expect("full parse").iso, Some(400));
+
+        let dir = std::env::temp_dir().join(format!("rawcon-exif64k-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("DSC0001.ARW");
+        std::fs::write(&path, &b).unwrap();
+        let meta = extract_metadata(&path);
+        assert_eq!(meta.make.as_deref(), Some("Canon"));
+        assert_eq!(meta.iso, Some(400));
+        assert_eq!(meta.capture_time.as_deref(), Some("2026-01-15 10:00:00"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

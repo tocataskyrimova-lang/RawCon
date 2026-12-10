@@ -194,6 +194,7 @@ fn decode_source(
     image::open(src).map_err(|e| e.to_string())
 }
 
+#[allow(dead_code)] // kept as the no-control convenience wrapper (used by tests)
 pub fn convert_files(
     source_root: &Path,
     files: &[PathBuf],
@@ -309,6 +310,16 @@ pub fn convert_files_ctrl(
             continue;
         }
         tasks.push(Task { src: src.clone(), rel, size, mtime_ns, out_path });
+    }
+
+    // Seed live Web-UI counters from the journal pre-check so a resumed job's
+    // progress bar starts at done_pre instead of 0.
+    if let Some(c) = &control {
+        c.done.store(done_pre, Ordering::Relaxed);
+        c.skipped.store(stats.skipped_done, Ordering::Relaxed);
+        c.errors.store(stats.errors, Ordering::Relaxed);
+        c.converted.store(0, Ordering::Relaxed);
+        c.low_res.store(0, Ordering::Relaxed);
     }
 
     struct Counters {
@@ -455,9 +466,18 @@ pub fn convert_files_ctrl(
                         if low_res {
                             counters.low_res.fetch_add(1, Ordering::Relaxed);
                         }
+                        if let Some(c) = &control {
+                            c.converted.fetch_add(1, Ordering::Relaxed);
+                            if low_res {
+                                c.low_res.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                     Err(e) => {
                         counters.errors.fetch_add(1, Ordering::Relaxed);
+                        if let Some(c) = &control {
+                            c.errors.fetch_add(1, Ordering::Relaxed);
+                        }
                         let mut msgs = counters.messages.lock().unwrap();
                         if msgs.len() < 20 {
                             msgs.push(format!("{}: {e}", task.src.display()));
