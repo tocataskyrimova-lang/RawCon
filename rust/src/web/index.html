@@ -7,6 +7,7 @@
   body { font-family: Segoe UI, system-ui, sans-serif; margin: 0; background: #14171c; color: #e6e9ee; }
   header { padding: 10px 16px; background: #1c2129; display: flex; gap: 8px; align-items: center; }
   header h1 { font-size: 17px; margin: 0 12px 0 0; }
+  .ver { font-size: 11px; color: #9fb0c3; border: 1px solid #3a424e; border-radius: 4px; padding: 1px 6px; letter-spacing: .04em; }
   .tab { background: #2a3038; color: #cfd6df; border: 1px solid #3a424e; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
   .tab.active { background: #0a64d8; color: #fff; }
   main { padding: 16px; max-width: 1280px; margin: 0 auto; }
@@ -64,7 +65,7 @@
 </head>
 <body>
 <header>
-  <h1>RawCon</h1>
+  <h1>RawCon</h1><span class="ver" id="appVer">__RAWCON_VERSION__</span>
   <button class="tab" data-tab="stage1">Стадия 1: Диск и конвертация</button>
   <button class="tab" data-tab="stage2">Стадия 2: Наведение порядка</button>
   <button class="tab" data-tab="stage3">Стадия 3: Портативная база</button>

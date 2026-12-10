@@ -33,4 +33,7 @@ lto = true
 codegen-units = 1
 opt-level = 3
 strip = true
-panic = "abort"
+# NOTE: web.rs::start_job relies on catch_unwind, which only works with
+# panic = "unwind". With "abort" a panicking background job would take the
+# whole server (and the Web UI) down instead of being reported as an error.
+panic = "unwind"

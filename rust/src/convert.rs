@@ -7,6 +7,7 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use image::imageops::FilterType;
@@ -56,6 +57,22 @@ pub fn profile_sig(p: &Profile) -> String {
     format!("{}|q={}|le={:?}", p.id, p.quality, p.long_edge)
 }
 
+/// Per-stage timings collected during a conversion (ROADMAP В0-3 benchmark).
+/// Atomic accumulators: workers add in parallel, the reader sums them.
+#[derive(Default)]
+pub struct ConvertTimings {
+    /// Source decode + orientation + resize.
+    pub decode_ns: AtomicU64,
+    /// JPEG encode + EXIF injection.
+    pub encode_ns: AtomicU64,
+    /// Write of the temporary output file.
+    pub write_ns: AtomicU64,
+    /// Verification of the written file.
+    pub verify_ns: AtomicU64,
+    /// Rename into place + journal commit.
+    pub journal_ns: AtomicU64,
+}
+
 #[derive(Default, Debug)]
 pub struct ConvertStats {
     pub converted: usize,
@@ -96,6 +113,32 @@ fn no_window(cmd: &mut std::process::Command) {
     }
 }
 
+/// Monotonic counter for external-decoder temp files. The PID alone is not
+/// unique across parallel workers, so two threads could stomp on each
+/// other's TIFF/JPG (docs/AUDIT.md backlog P0-2).
+static EXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Numeric part of the current thread id (std::ThreadId renders as
+/// "ThreadId(7)"). Used for readability only — EXT_TMP_SEQ guarantees
+/// uniqueness.
+fn thread_tag() -> String {
+    let id = format!("{:?}", std::thread::current().id());
+    let digits: String = id.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() { "0".to_string() } else { digits }
+}
+
+/// Unique temp path for one external-decoder invocation.
+fn external_tmp_path(prefix: &str, ext: &str) -> PathBuf {
+    let seq = EXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "rawcon_{prefix}_{}_{}_{seq}.{ext}",
+        std::process::id(),
+        thread_tag()
+    ))
+}
+
+/// Run an external decoder and read its output. The temp file is removed on
+/// every exit path, including a failing decoder.
 fn decode_with_external(src: &Path, exe: &Path) -> Option<DynamicImage> {
     let name = exe
         .file_name()
@@ -103,40 +146,37 @@ fn decode_with_external(src: &Path, exe: &Path) -> Option<DynamicImage> {
         .unwrap_or_default();
     if name.contains("dcraw") {
         // Develop to 8-bit TIFF (NOT -e, which only extracts the preview).
-        // NOTE(relay): tmp name is keyed only by pid — with parallel workers
-        // (up to 8) concurrent external decodes can collide on this path.
-        // Make it unique per call (nanos/counter) before relying on this.
-        let tmp = std::env::temp_dir().join(format!("rawcon_dcraw_{}.tif", std::process::id()));
-        let mut cmd = std::process::Command::new(exe);
-        no_window(&mut cmd);
-        let out = cmd
-            .args(["-w", "-o", "1", "-q", "3", "-T", "-Z"])
-            .arg(tmp.to_string_lossy().to_string())
-            .arg(src)
-            .output()
-            .ok()?;
-        let img = if out.status.success() || tmp.exists() {
-            image::open(&tmp).ok()
-        } else {
-            None
-        };
+        let tmp = external_tmp_path("dcraw", "tif");
+        let img = (|| {
+            let mut cmd = std::process::Command::new(exe);
+            no_window(&mut cmd);
+            let out = cmd
+                .args(["-w", "-o", "1", "-q", "3", "-T", "-Z"])
+                .arg(tmp.to_string_lossy().to_string())
+                .arg(src)
+                .output()
+                .ok()?;
+            if out.status.success() || tmp.exists() {
+                image::open(&tmp).ok()
+            } else {
+                None
+            }
+        })();
         let _ = std::fs::remove_file(&tmp);
         return img;
     }
     if name.contains("darktable") {
-        // NOTE(relay): same pid-only tmp-name collision risk as dcraw above.
-        let tmp = std::env::temp_dir().join(format!(
-            "rawcon_dt_{}.jpg",
-            std::process::id()
-        ));
-        let mut cmd = std::process::Command::new(exe);
-        no_window(&mut cmd);
-        let out = cmd.arg(src).arg(&tmp).output().ok()?;
-        let img = if out.status.success() || tmp.exists() {
-            image::open(&tmp).ok()
-        } else {
-            None
-        };
+        let tmp = external_tmp_path("dt", "jpg");
+        let img = (|| {
+            let mut cmd = std::process::Command::new(exe);
+            no_window(&mut cmd);
+            let out = cmd.arg(src).arg(&tmp).output().ok()?;
+            if out.status.success() || tmp.exists() {
+                image::open(&tmp).ok()
+            } else {
+                None
+            }
+        })();
         let _ = std::fs::remove_file(&tmp);
         return img;
     }
@@ -205,8 +245,8 @@ pub fn convert_files(
     profile: &Profile,
     journal: &WorkJournal,
     progress: Option<&mut dyn FnMut(usize, usize)>,
-) -> ConvertStats {
-    convert_files_ctrl(source_root, files, profile, journal, progress, None, false)
+) -> Result<ConvertStats, String> {
+    convert_files_ctrl(source_root, files, profile, journal, progress, None, false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,8 +258,10 @@ pub fn convert_files_ctrl(
     mut progress: Option<&mut dyn FnMut(usize, usize)>,
     control: Option<JobControl>,
     use_external_decoder: bool,
-) -> ConvertStats {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    // Optional per-stage timing collector (benchmark runs).
+    timings: Option<&ConvertTimings>,
+) -> Result<ConvertStats, String> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Mutex};
 
     let external = if use_external_decoder {
@@ -346,12 +388,9 @@ pub fn convert_files_ctrl(
         stopped: AtomicBool::new(false),
         messages: Mutex::new(stats.error_messages.clone()),
     });
-    let journal_arc = Arc::new(Mutex::new(
-        journal.reopen().unwrap_or_else(|_| {
-            // Journal path is known-good (caller opened it); panic is visible in tests.
-            panic!("cannot reopen work journal for parallel conversion")
-        }),
-    ));
+    let journal_arc = Arc::new(Mutex::new(journal.reopen().map_err(|e| {
+        format!("cannot reopen work journal for parallel conversion: {e}")
+    })?));
     let next_idx = Arc::new(AtomicUsize::new(0));
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -366,6 +405,7 @@ pub fn convert_files_ctrl(
             let next_idx = next_idx.clone();
             let control = control.clone();
             let external = external.clone();
+            let timings = timings;
             let sig_ref = &sig;
             let tasks_ref = &tasks;
             scope.spawn(move || loop {
@@ -387,6 +427,7 @@ pub fn convert_files_ctrl(
                 }
                 let task = &tasks_ref[idx];
                 let result = (|| -> Result<(u64, bool), String> {
+                    let t_stage = Instant::now();
                     std::fs::create_dir_all(task.out_path.parent().unwrap()).map_err(|e| e.to_string())?;
                     let meta = exif::extract_metadata(&task.src);
                     let decoded = decode_source(&task.src, &meta, external.as_deref())?;
@@ -399,6 +440,7 @@ pub fn convert_files_ctrl(
                     let low_res = RAW_EXTS.contains(&src_ext.as_str()) && dw.max(dh) < 2000;
                     let img = correct_orientation(decoded, meta.orientation);
                     let img = resize_long_edge(img, profile.long_edge);
+                    let t_decoded = t_stage.elapsed();
                     let uniq = format!(
                         "{}{}",
                         std::process::id(),
@@ -426,10 +468,12 @@ pub fn convert_files_ctrl(
                         }
                     }
                     let jpeg_bytes = exif::inject_into_jpeg(cursor.into_inner(), &meta);
+                    let t_encoded = t_stage.elapsed();
                     if let Err(e) = std::fs::write(&tmp, &jpeg_bytes) {
                         let _ = std::fs::remove_file(&tmp);
                         return Err(e.to_string());
                     }
+                    let t_written = t_stage.elapsed();
                     let verified = (|| -> Result<u64, String> {
                         let m = std::fs::metadata(&tmp).map_err(|e| e.to_string())?;
                         if m.len() == 0 {
@@ -440,7 +484,8 @@ pub fn convert_files_ctrl(
                         let _ = v.dimensions();
                         Ok(m.len())
                     })();
-                    match verified {
+                    let t_verified = t_stage.elapsed();
+                    let out = match verified {
                         Ok(out_size) => {
                             std::fs::rename(&tmp, &task.out_path).map_err(|e| e.to_string())?;
                             let out_rel = task
@@ -460,7 +505,29 @@ pub fn convert_files_ctrl(
                             let _ = std::fs::remove_file(&tmp);
                             Err(e)
                         }
+                    };
+                    if let Some(tm) = timings {
+                        let t_end = t_stage.elapsed();
+                        tm.decode_ns
+                            .fetch_add(t_decoded.as_nanos() as u64, Ordering::Relaxed);
+                        tm.encode_ns.fetch_add(
+                            (t_encoded - t_decoded).as_nanos() as u64,
+                            Ordering::Relaxed,
+                        );
+                        tm.write_ns.fetch_add(
+                            (t_written - t_encoded).as_nanos() as u64,
+                            Ordering::Relaxed,
+                        );
+                        tm.verify_ns.fetch_add(
+                            (t_verified - t_written).as_nanos() as u64,
+                            Ordering::Relaxed,
+                        );
+                        tm.journal_ns.fetch_add(
+                            (t_end - t_verified).as_nanos() as u64,
+                            Ordering::Relaxed,
+                        );
                     }
+                    out
                 })();
                 match result {
                     Ok((out_size, low_res)) => {
@@ -508,7 +575,7 @@ pub fn convert_files_ctrl(
     if let Some(p) = progress.as_deref_mut() {
         p(total, total);
     }
-    stats
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -586,7 +653,8 @@ mod tests {
 
         let journal = WorkJournal::open(&root.join(".photon_work.sqlite")).unwrap();
         let spec = spec_for("UNIVERSAL", None, None).unwrap();
-        let stats = convert_files(&root, &[arw, src_jpg.clone()], &spec, &journal, None);
+        let stats =
+            convert_files(&root, &[arw, src_jpg.clone()], &spec, &journal, None).expect("convert");
         assert_eq!(stats.converted, 2, "{stats:?}");
         assert_eq!(stats.low_res_previews, 1, "{stats:?}");
 
@@ -608,5 +676,29 @@ mod tests {
         std::fs::File::create(&f).unwrap().write_all(b"MZ").unwrap();
         assert_eq!(find_external_decoder_in(&dir), Some(f));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P0-2: parallel external decodes must not share a temp file. The old
+    /// implementation keyed the name on the PID only, so up to 8 workers
+    /// overwrote each other's TIFF/JPG.
+    #[test]
+    fn external_decoder_tmp_paths_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let p = external_tmp_path("dcraw", "tif");
+            assert!(seen.insert(p.clone()), "duplicate tmp path: {p:?}");
+        }
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| external_tmp_path("dt", "jpg")))
+            .collect();
+        let paths: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let unique: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        assert_eq!(
+            unique.len(),
+            paths.len(),
+            "parallel decoders must not share a tmp path"
+        );
+        assert!(paths.iter().all(|p| p.to_string_lossy().ends_with(".jpg")));
     }
 }

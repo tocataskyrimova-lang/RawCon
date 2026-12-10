@@ -17,7 +17,13 @@ use crate::job::JobControl;
 use crate::scanner::{Kind, ScanOptions};
 use crate::volume;
 
-const INDEX_HTML: &str = include_str!("web/index.html");
+const INDEX_HTML_TEMPLATE: &str = include_str!("web/index.html");
+
+/// The frontend is a single embedded file, so it cannot know the commit it
+/// was built from — the build stamp is injected at serve time.
+fn index_html() -> String {
+    INDEX_HTML_TEMPLATE.replace("__RAWCON_VERSION__", crate::VERSION)
+}
 
 #[derive(Clone, Default)]
 pub struct JobInfo {
@@ -486,7 +492,15 @@ fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<At
     };
     let path = req.path.as_str();
     match (req.method.as_str(), path) {
-        ("GET", "/") => respond(&mut stream, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
+        ("GET", "/") => {
+            let html = index_html();
+            respond(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes())
+        }
+        ("GET", "/api/version") => respond_json(&mut stream, 200, &serde_json::json!({
+            "version": crate::VERSION,
+            "package_version": env!("CARGO_PKG_VERSION"),
+            "commit": env!("RAWCON_COMMIT"),
+        })),
         ("GET", "/api/state") => {
             let root = resolve_db_root(state, &req.query);
             let (has_db, sessions_count, photos_count, derivatives_count, derivatives_bytes, volumes_online, volumes_total) =
@@ -624,6 +638,7 @@ fn handle_scan(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -> st
                 include_organized_img: false,
                 control: Some(control),
                 on_tree_ready: Some(&on_tree),
+                timings: None,
             },
         )
         .map_err(|e| e.to_string())?;
@@ -655,7 +670,12 @@ fn handle_convert(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) ->
         let scan = crate::scanner::scan_light_with(
             &root,
             90,
-            ScanOptions { include_organized_img: false, control: Some(control.clone()), on_tree_ready: None },
+            ScanOptions {
+                include_organized_img: false,
+                control: Some(control.clone()),
+                on_tree_ready: None,
+                timings: None,
+            },
         )
         .map_err(|e| e.to_string())?;
         let files: Vec<PathBuf> = scan
@@ -682,8 +702,8 @@ fn handle_convert(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) ->
         };
         let stats = crate::convert::convert_files_ctrl(
             &root, &files, &spec, &journal,
-            Some(&mut prog), Some(control), use_external,
-        );
+            Some(&mut prog), Some(control), use_external, None,
+        )?;
         {
             let mut job = st2.job.lock().unwrap();
             job.converted = stats.converted;
@@ -724,11 +744,11 @@ fn handle_organize(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) -
         if mode == "leave" {
             return Ok(serde_json::json!({"mode": "leave", "moved": 0}));
         }
-        let org = crate::organize::Organizer::new(&source, target.as_deref(), gap);
+        let org = crate::organize::Organizer::new(&source, target.as_deref(), gap)?;
         let result = if mode == "resume" {
             org.execute_plan_ctrl(None, None, Some(control))
         } else {
-            let plan = org.build_plan(None);
+            let plan = org.build_plan(None)?;
             org.execute_plan_ctrl(Some(&plan.plan_id), None, Some(control))
         };
         {
@@ -777,8 +797,14 @@ fn handle_organize_preview(stream: &mut TcpStream, _state: &Arc<AppState>, body:
     }
     let target = json_str(&v, "target").map(PathBuf::from);
     let gap = v.get("gap_minutes").and_then(|x| x.as_i64()).unwrap_or(90);
-    let org = crate::organize::Organizer::new(&source, target.as_deref(), gap);
-    let plan = org.build_plan_persist(None, false);
+    let org = match crate::organize::Organizer::new(&source, target.as_deref(), gap) {
+        Ok(o) => o,
+        Err(e) => return respond_json(stream, 500, &err_json(&e)),
+    };
+    let plan = match org.build_plan_persist(None, false) {
+        Ok(p) => p,
+        Err(e) => return respond_json(stream, 500, &err_json(&e)),
+    };
     respond_json(stream, 200, &serde_json::json!({
         "plan_id": plan.plan_id,
         "shoots": plan.shoots.iter().map(|s| serde_json::json!({
@@ -1153,5 +1179,59 @@ mod tests {
         assert_eq!(percent_decode("a%20b+c"), "a b c");
         let q = parse_query("camera=EOS%20R5&year=2026");
         assert_eq!(q.get("camera").map(|s| s.as_str()), Some("EOS R5"));
+    }
+
+    /// A panic inside a background job must be reported as a failed job, not
+    /// as a dead server. This only holds when the release profile unwinds
+    /// (`catch_unwind` is a no-op under `panic = "abort"`).
+    #[test]
+    fn job_panic_is_reported_as_error() {
+        let dir = std::env::temp_dir().join(format!("rawcon-panic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(AppState::new(dir.clone()));
+        let st = state.clone();
+        let started = start_job(st, "panic-probe", move |_st, _ctrl| -> Result<serde_json::Value, String> {
+            panic!("boom");
+        });
+        assert!(started.is_ok(), "job must start: {started:?}");
+
+        let mut snap = state.snapshot();
+        for _ in 0..500 {
+            if snap.get("status").and_then(|s| s.as_str()) != Some("running") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            snap = state.snapshot();
+        }
+        assert_eq!(
+            snap.get("status").and_then(|s| s.as_str()),
+            Some("error"),
+            "panicking job must land in status=error: {snap}"
+        );
+        assert!(
+            snap.get("error").and_then(|e| e.as_str()).is_some(),
+            "error message must be present: {snap}"
+        );
+        // The server state stays usable after the panic.
+        assert_eq!(state.snapshot().get("status").and_then(|s| s.as_str()), Some("error"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Guard for the release profile: `panic = "abort"` silently disables
+    /// `catch_unwind`, so the panic test above would pass in debug builds
+    /// while the shipped binary would still die on a panicking job.
+    #[test]
+    fn release_profile_does_not_abort_on_panic() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest).expect("Cargo.toml");
+        let release = text
+            .split("[profile.release]")
+            .nth(1)
+            .expect("[profile.release] section in Cargo.toml");
+        assert!(
+            !release.contains("panic = \"abort\""),
+            "release profile must not use panic=abort: catch_unwind would never run"
+        );
     }
 }

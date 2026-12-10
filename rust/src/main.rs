@@ -7,6 +7,7 @@
 //! a single JSON object on stdout.
 
 mod assemble;
+mod bench;
 mod convert;
 mod datetime;
 mod exif;
@@ -25,8 +26,11 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
+/// Build stamp: package version + source revision (see build.rs).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("RAWCON_COMMIT"));
+
 #[derive(Parser)]
-#[command(name = "rawcon", about = "RawCon — трёхстадийный конвейер фотоархива (native, no Python)")]
+#[command(name = "rawcon", version = VERSION, about = "RawCon — трёхстадийный конвейер фотоархива (native, no Python)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -88,6 +92,11 @@ enum Cmd {
         #[arg(long, default_value_t = 90)]
         gap_minutes: i64,
     },
+    /// Benchmark harness: per-phase timings and a synthetic library generator
+    Bench {
+        #[command(subcommand)]
+        cmd: BenchCmd,
+    },
     /// Stage-3: assemble/update the portable RawCon node
     Assemble {
         #[arg(long)]
@@ -103,6 +112,44 @@ enum Cmd {
         /// Also copy rawcon.exe next to the assembled node
         #[arg(long, default_value_t = false)]
         deploy: bool,
+    },
+}
+
+/// Subcommands of `rawcon.exe bench`.
+#[derive(Subcommand)]
+enum BenchCmd {
+    /// Timed two-phase scan of a directory (per-phase breakdown)
+    Scan {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long, default_value_t = 90)]
+        gap_minutes: i64,
+        /// Output a JSON object (the default; accepted for scripting parity)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Timed conversion of every RAW under a directory (per-stage breakdown)
+    Convert {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long, default_value = "UNIVERSAL")]
+        profile: String,
+        #[arg(long)]
+        quality: Option<u8>,
+        #[arg(long)]
+        long_edge: Option<u32>,
+        /// Output a JSON object (the default; accepted for scripting parity)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a deterministic synthetic photo library to measure on
+    Gen {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 500)]
+        files: usize,
+        #[arg(long, default_value_t = 20)]
+        dirs: usize,
     },
 }
 
@@ -290,9 +337,15 @@ fn run(cmd: Cmd) -> i32 {
             let mut prog = |done: usize, total: usize| {
                 eprintln!("[convert] {done}/{total}");
             };
-            let stats = convert::convert_files_ctrl(
-                &root, &files, &spec, &journal, Some(&mut prog), None, use_external_decoder,
-            );
+            let stats = match convert::convert_files_ctrl(
+                &root, &files, &spec, &journal, Some(&mut prog), None, use_external_decoder, None,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    print_json(&serde_json::json!({"error": e}));
+                    return 1;
+                }
+            };
             print_json(&serde_json::json!({
                 "source": root.to_string_lossy(),
                 "profile": profile,
@@ -310,8 +363,20 @@ fn run(cmd: Cmd) -> i32 {
             if stats.errors == 0 { 0 } else { 1 }
         }
         Cmd::Organize { source, target, gap_minutes, plan_only } => {
-            let org = organize::Organizer::new(&source, target.as_deref(), gap_minutes);
-            let plan = org.build_plan(None);
+            let org = match organize::Organizer::new(&source, target.as_deref(), gap_minutes) {
+                Ok(o) => o,
+                Err(e) => {
+                    print_json(&serde_json::json!({"error": e}));
+                    return 1;
+                }
+            };
+            let plan = match org.build_plan(None) {
+                Ok(p) => p,
+                Err(e) => {
+                    print_json(&serde_json::json!({"error": e}));
+                    return 1;
+                }
+            };
             let plan_json = serde_json::json!({
                 "plan_id": plan.plan_id,
                 "items": plan.items.iter().map(|i| serde_json::json!({
@@ -331,10 +396,37 @@ fn run(cmd: Cmd) -> i32 {
             0
         }
         Cmd::OrganizeResume { source, target, gap_minutes } => {
-            let org = organize::Organizer::new(&source, target.as_deref(), gap_minutes);
+            let org = match organize::Organizer::new(&source, target.as_deref(), gap_minutes) {
+                Ok(o) => o,
+                Err(e) => {
+                    print_json(&serde_json::json!({"error": e}));
+                    return 1;
+                }
+            };
             let res = org.execute_plan(None, None);
             print_json(&serde_json::json!({"result": res}));
             0
+        }
+        Cmd::Bench { cmd } => {
+            let v = match cmd {
+                BenchCmd::Scan { source, gap_minutes, json: _ } => {
+                    bench::bench_scan(&source, gap_minutes)
+                }
+                BenchCmd::Convert {
+                    source,
+                    profile,
+                    quality,
+                    long_edge,
+                    json: _,
+                } => bench::bench_convert(&source, &profile, quality, long_edge),
+                BenchCmd::Gen { out, files, dirs } => bench::bench_gen(&out, files, dirs),
+            };
+            print_json(&v);
+            if v.get("error").is_some() {
+                1
+            } else {
+                0
+            }
         }
         Cmd::Assemble { source, target, profile, gap_minutes, convert_missing, deploy } => {
             let mut prog = |done: usize, total: usize| {

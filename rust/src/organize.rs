@@ -117,28 +117,42 @@ fn existing_shoot_ids(target_root: &Path, journal: &WorkJournal) -> HashSet<Stri
 }
 
 impl Organizer {
-    pub fn new(source_root: &Path, target_root: Option<&Path>, gap_minutes: i64) -> Self {
+    pub fn new(
+        source_root: &Path,
+        target_root: Option<&Path>,
+        gap_minutes: i64,
+    ) -> Result<Self, String> {
         let source_root = crate::scanner::strip_verbatim(
             &source_root.canonicalize().unwrap_or_else(|_| source_root.to_path_buf()),
         );
         let target_root = target_root
             .map(|p| crate::scanner::strip_verbatim(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf())))
             .unwrap_or_else(|| source_root.clone());
-        let journal = WorkJournal::open(&work_journal_path(&source_root)).expect("open work journal");
-        Self { source_root, target_root, gap_minutes, journal }
+        let journal = WorkJournal::open(&work_journal_path(&source_root))
+            .map_err(|e| format!("cannot open work journal: {e}"))?;
+        Ok(Self { source_root, target_root, gap_minutes, journal })
     }
 
-    pub fn build_plan(&self, plan_id: Option<String>) -> OrganizePlan {
+    pub fn build_plan(&self, plan_id: Option<String>) -> Result<OrganizePlan, String> {
         self.build_plan_persist(plan_id, true)
     }
 
-    pub fn build_plan_persist(&self, plan_id: Option<String>, persist: bool) -> OrganizePlan {
+    pub fn build_plan_persist(
+        &self,
+        plan_id: Option<String>,
+        persist: bool,
+    ) -> Result<OrganizePlan, String> {
         let scan = scan_light_with(
             &self.source_root,
             self.gap_minutes,
-            ScanOptions { include_organized_img: true, control: None, on_tree_ready: None },
+            ScanOptions {
+                include_organized_img: true,
+                control: None,
+                on_tree_ready: None,
+                timings: None,
+            },
         )
-        .unwrap_or_else(|_| panic!("cannot scan {}", self.source_root.display()));
+        .map_err(|e| format!("cannot scan {}: {e}", self.source_root.display()))?;
         let files: Vec<LightFile> = scan.files;
 
         // Associations on AssocCand views.
@@ -321,9 +335,11 @@ impl Organizer {
             .map(|i| (i.src.to_string_lossy().to_string(), i.dst.to_string_lossy().to_string(), i.kind.clone()))
             .collect();
         if persist {
-            self.journal.create_move_plan(&plan_id, &rows).expect("persist move plan");
+            self.journal
+                .create_move_plan(&plan_id, &rows)
+                .map_err(|e| format!("cannot persist move plan: {e}"))?;
         }
-        OrganizePlan { plan_id, items, shoots }
+        Ok(OrganizePlan { plan_id, items, shoots })
     }
 
     pub fn execute_plan(&self, plan_id: Option<&str>, limit: Option<usize>) -> serde_json::Value {

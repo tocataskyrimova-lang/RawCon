@@ -329,13 +329,20 @@ fn assign_sessions_db(
         .cloned()
         .collect();
 
+    // `dated` holds only parseable timestamps, but EXIF strings come from
+    // user-controlled files: never unwrap on them, skip instead.
     let mut clusters: Vec<Vec<(String, String, Option<String>)>> = Vec::new();
     for p in &dated {
-        let cur = datetime::parse_dt(p.2.as_deref().unwrap_or("")).unwrap();
+        let Some(cur) = datetime::parse_dt(p.2.as_deref().unwrap_or("")) else {
+            continue;
+        };
         match clusters.last_mut() {
             Some(last) => {
-                let prev = datetime::parse_dt(last.last().unwrap().2.as_deref().unwrap_or("")).unwrap();
-                if cur.to_epoch_seconds() - prev.to_epoch_seconds() <= gap_minutes * 60 {
+                let prev = datetime::parse_dt(last.last().unwrap().2.as_deref().unwrap_or(""));
+                let same_window = prev
+                    .map(|pd| cur.to_epoch_seconds() - pd.to_epoch_seconds() <= gap_minutes * 60)
+                    .unwrap_or(false);
+                if same_window {
                     last.push(p.clone());
                 } else {
                     clusters.push(vec![p.clone()]);
@@ -346,8 +353,18 @@ fn assign_sessions_db(
     }
 
     for cl in &clusters {
-        let cl_start = datetime::parse_dt(cl.first().unwrap().2.as_deref().unwrap_or("")).unwrap();
-        let cl_end = datetime::parse_dt(cl.last().unwrap().2.as_deref().unwrap_or("")).unwrap();
+        let Some(cl_start) = cl
+            .first()
+            .and_then(|f| datetime::parse_dt(f.2.as_deref().unwrap_or("")))
+        else {
+            continue;
+        };
+        let Some(cl_end) = cl
+            .last()
+            .and_then(|f| datetime::parse_dt(f.2.as_deref().unwrap_or("")))
+        else {
+            continue;
+        };
         let mut matching: Vec<&SessRow> = Vec::new();
         for s in &existing {
             let (Some(ss), Some(se)) = (
@@ -446,7 +463,12 @@ pub fn assemble(
     let scan = scan_light_with(
         &source_root,
         gap_minutes,
-        ScanOptions { include_organized_img: true, control: control.clone(), on_tree_ready: None },
+        ScanOptions {
+            include_organized_img: true,
+            control: control.clone(),
+            on_tree_ready: None,
+            timings: None,
+        },
     )
     .map_err(|e| e.to_string())?;
 
@@ -467,9 +489,10 @@ pub fn assemble(
                 Some(p) => Some(p),
                 None => None,
             };
-            let _ = crate::convert::convert_files_ctrl(
-                &source_root, &raws, &spec, &journal, prog, control.clone(), false,
-            );
+            crate::convert::convert_files_ctrl(
+                &source_root, &raws, &spec, &journal, prog, control.clone(), false, None,
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
 

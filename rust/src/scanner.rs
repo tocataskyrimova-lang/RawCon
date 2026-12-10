@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use walkdir::WalkDir;
 
@@ -169,6 +169,19 @@ fn mtime_ns_of(p: &Path) -> i128 {
     }
 }
 
+/// Per-phase timings collected during a scan (ROADMAP В0-3 benchmark).
+/// `Cell` keeps the collector allocation-free and shareable by reference.
+#[derive(Clone, Default)]
+pub struct ScanTimings {
+    pub inventory_ms: std::cell::Cell<u128>,
+    pub tree_ms: std::cell::Cell<u128>,
+    pub exif_ms: std::cell::Cell<u128>,
+    pub aggregate_ms: std::cell::Cell<u128>,
+    pub dirs: std::cell::Cell<usize>,
+    pub candidates: std::cell::Cell<usize>,
+    pub accepted: std::cell::Cell<usize>,
+}
+
 #[derive(Clone, Default)]
 pub struct ScanOptions<'a> {
     /// Keep organized `<shoot>/Img` dirs (Stage2/3 collection); Stage-1 light
@@ -179,6 +192,8 @@ pub struct ScanOptions<'a> {
     /// Fired right after Phase 1 (inventory) with the RAW directory tree, so
     /// the Web UI can show folders before EXIF reading (Phase 2) finishes.
     pub on_tree_ready: Option<&'a dyn Fn(&DirNode)>,
+    /// Optional per-phase timing collector (benchmark runs).
+    pub timings: Option<&'a ScanTimings>,
 }
 
 pub fn scan_light(root: &Path, gap_minutes: i64) -> std::io::Result<ScanResult> {
@@ -267,7 +282,7 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
 
     let root = strip_verbatim(&root.canonicalize()?);
     let excluded: HashSet<&str> = EXCLUDED_DIRS.iter().copied().collect();
-    let ScanOptions { include_organized_img, control, on_tree_ready } = opts;
+    let ScanOptions { include_organized_img, control, on_tree_ready, timings } = opts;
     let mut result = ScanResult {
         source_root: root.clone(),
         files: Vec::new(),
@@ -285,6 +300,8 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
         c.done.store(0, Ordering::Relaxed);
     }
     let mut candidates: Vec<RawEntry> = Vec::new();
+    let mut dirs_seen = 0usize;
+    let t_inventory = Instant::now();
     let walker = WalkDir::new(&root).follow_links(false);
     'walk: for entry in walker.into_iter().filter_entry(|e| {
         if e.depth() == 0 {
@@ -315,6 +332,9 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
             }
         };
         if !entry.file_type().is_file() {
+            if entry.file_type().is_dir() {
+                dirs_seen += 1;
+            }
             continue;
         }
         let md = match entry.metadata() {
@@ -357,8 +377,14 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
         let mtime_ns = md.modified().map(mtime_ns_from).unwrap_or(0);
         candidates.push(RawEntry { path, rel_path, size, mtime_ns, ext, is_raw });
     }
+    if let Some(t) = timings {
+        t.inventory_ms.set(t_inventory.elapsed().as_millis());
+        t.dirs.set(dirs_seen);
+        t.candidates.set(candidates.len());
+    }
 
     // RAW tree needs no EXIF: build and publish it immediately after Phase 1.
+    let t_tree = Instant::now();
     let mut own_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     for cand in &candidates {
         if cand.is_raw {
@@ -378,8 +404,12 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
     if let (Some(cb), Some(tree)) = (on_tree_ready, &result.raw_tree) {
         cb(tree);
     }
+    if let Some(t) = timings {
+        t.tree_ms.set(t_tree.elapsed().as_millis());
+    }
 
     // ---- Phase 2: parallel EXIF reads (64 KiB heads, pool capped at 4) ----
+    let t_exif = Instant::now();
     if let Some(c) = &control {
         c.set_phase("exif");
         c.total.store(candidates.len(), Ordering::Relaxed);
@@ -446,12 +476,19 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
             });
         }
     });
+    if let Some(t) = timings {
+        t.exif_ms.set(t_exif.elapsed().as_millis());
+    }
     result.rejected_jpgs = rejected.load(Ordering::Relaxed);
     let mut files = collected.lock().unwrap().clone();
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     result.files = files;
+    if let Some(t) = timings {
+        t.accepted.set(result.files.len());
+    }
 
     // Camera aggregation over the (sorted) accepted files.
+    let t_agg = Instant::now();
     let mut cam_map: std::collections::HashMap<(String, String), CameraSummary> =
         std::collections::HashMap::new();
     let mut cam_times: std::collections::HashMap<(String, String), Vec<String>> =
@@ -511,6 +548,9 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
         tb.cmp(&ta).then(a.make.cmp(&b.make)).then(a.model.cmp(&b.model))
     });
     result.cameras = cameras;
+    if let Some(t) = timings {
+        t.aggregate_ms.set(t_agg.elapsed().as_millis());
+    }
     Ok(result)
 }
 
@@ -584,6 +624,7 @@ mod tests {
                 include_organized_img: false,
                 control: Some(control.clone()),
                 on_tree_ready: Some(&on_tree),
+                timings: None,
             },
         )
         .expect("two-phase scan");
