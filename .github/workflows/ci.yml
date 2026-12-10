@@ -19,6 +19,9 @@ jobs:
       - name: Show toolchain
         run: rustc --version
 
+      - name: Add fmt/clippy components
+        run: rustup component add rustfmt clippy
+
       - name: Format check
         run: cargo fmt --check
 
