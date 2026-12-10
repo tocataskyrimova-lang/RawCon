@@ -672,6 +672,7 @@ fn handle_convert(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) ->
         .unwrap_or_default();
     let profile = json_str(&v, "profile").unwrap_or("UNIVERSAL").to_string();
     let use_external = v.get("use_external_decoder").and_then(|x| x.as_bool()).unwrap_or(false);
+    let verify_deep = v.get("verify_deep").and_then(|x| x.as_bool()).unwrap_or(false);
     let st = state.clone();
     match start_job(st, "convert", move |st2, control| {
         let root = crate::scanner::strip_verbatim(&source.canonicalize().map_err(|e| e.to_string())?);
@@ -710,7 +711,7 @@ fn handle_convert(stream: &mut TcpStream, state: &Arc<AppState>, body: &[u8]) ->
         };
         let stats = crate::convert::convert_files_ctrl(
             &root, &files, &spec, &journal,
-            Some(&mut prog), Some(control), use_external, None,
+            Some(&mut prog), Some(control), use_external, None, verify_deep,
         )?;
         {
             let mut job = st2.job.lock().unwrap();

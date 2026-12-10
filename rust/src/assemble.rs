@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use image::GenericImageView as _;
 
 use crate::datetime;
 use crate::identity::{blake_hex_short, make_asset_id, make_frame_id, make_photo_id_from_digest, stat_digest};
@@ -490,7 +489,7 @@ pub fn assemble(
                 None => None,
             };
             crate::convert::convert_files_ctrl(
-                &source_root, &raws, &spec, &journal, prog, control.clone(), false, None,
+                &source_root, &raws, &spec, &journal, prog, control.clone(), false, None, false,
             )
             .map_err(|e| e.to_string())?;
         }
@@ -791,15 +790,29 @@ pub fn assemble(
             std::fs::create_dir_all(target_file.parent().unwrap()).map_err(|e| e.to_string())?;
             let tmp_file = tmp_root.join(format!("{}.tmp", uuid_hex()));
             std::fs::copy(&deriv_src, &tmp_file).map_err(|e| e.to_string())?;
+            // В1-1 fast verification of the copy: on-disk length must match
+            // the source (short-copy guard), JPEG markers checked in memory,
+            // dimensions read from the SOF header — no full decode. Non-JPEG
+            // derivatives (legacy TIFF/PNG) keep the deep-decode fallback.
             let verified = (|| -> Result<(u32, u32, u64), String> {
-                let bytes = std::fs::read(&tmp_file).map_err(|e| e.to_string())?;
-                let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-                let (w, h) = img.dimensions();
+                let src_len = std::fs::metadata(&deriv_src).map_err(|e| e.to_string())?.len();
                 let sz = std::fs::metadata(&tmp_file).map_err(|e| e.to_string())?.len();
                 if sz == 0 {
                     return Err("empty derivative".into());
                 }
-                Ok((w, h, sz))
+                if sz != src_len {
+                    return Err(format!("short copy: {sz} of {src_len} bytes"));
+                }
+                let bytes = std::fs::read(&tmp_file).map_err(|e| e.to_string())?;
+                if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+                    crate::convert::verify_jpeg_bytes(&bytes)?;
+                    let (w, h) = crate::convert::jpeg_dimensions(&bytes)
+                        .ok_or_else(|| "no JPEG SOF segment (corrupt derivative)".to_string())?;
+                    Ok((w, h, sz))
+                } else {
+                    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+                    Ok((img.width(), img.height(), sz))
+                }
             })();
             let (w, h, fsize) = match verified {
                 Ok(v) => v,

@@ -71,6 +71,10 @@ enum Cmd {
         /// Prefer an external RAW decoder next to the exe (dcraw_emu/darktable-cli)
         #[arg(long, default_value_t = false)]
         use_external_decoder: bool,
+        /// Full-decode every output for verification (slow; default is the
+        /// SOI/EOI marker + on-disk length check, ROADMAP В1-1)
+        #[arg(long, default_value_t = false)]
+        verify_deep: bool,
     },
     /// Stage-2: build + execute the organize move plan
     Organize {
@@ -141,6 +145,9 @@ enum BenchCmd {
         /// Output a JSON object (the default; accepted for scripting parity)
         #[arg(long)]
         json: bool,
+        /// Full-decode verification instead of the SOI/EOI fast check
+        #[arg(long, default_value_t = false)]
+        verify_deep: bool,
     },
     /// Generate a deterministic synthetic photo library to measure on
     Gen {
@@ -303,7 +310,7 @@ fn run(cmd: Cmd) -> i32 {
                 }
             }
         }
-        Cmd::Convert { source, dirs, profile, quality, long_edge, gap_minutes, use_external_decoder } => {
+        Cmd::Convert { source, dirs, profile, quality, long_edge, gap_minutes, use_external_decoder, verify_deep } => {
             let root = scanner::strip_verbatim(
                 &source.canonicalize().unwrap_or_else(|_| source.clone()),
             );
@@ -338,7 +345,7 @@ fn run(cmd: Cmd) -> i32 {
                 eprintln!("[convert] {done}/{total}");
             };
             let stats = match convert::convert_files_ctrl(
-                &root, &files, &spec, &journal, Some(&mut prog), None, use_external_decoder, None,
+                &root, &files, &spec, &journal, Some(&mut prog), None, use_external_decoder, None, verify_deep,
             ) {
                 Ok(s) => s,
                 Err(e) => {
@@ -418,7 +425,8 @@ fn run(cmd: Cmd) -> i32 {
                     quality,
                     long_edge,
                     json: _,
-                } => bench::bench_convert(&source, &profile, quality, long_edge),
+                    verify_deep,
+                } => bench::bench_convert(&source, &profile, quality, long_edge, verify_deep),
                 BenchCmd::Gen { out, files, dirs } => bench::bench_gen(&out, files, dirs),
             };
             print_json(&v);

@@ -71,6 +71,7 @@ pub fn bench_convert(
     profile_id: &str,
     quality: Option<u8>,
     long_edge: Option<u32>,
+    verify_deep: bool,
 ) -> serde_json::Value {
     let root = crate::scanner::strip_verbatim(
         &source.canonicalize().unwrap_or_else(|_| source.to_path_buf()),
@@ -104,6 +105,7 @@ pub fn bench_convert(
         None,
         false,
         Some(&timings),
+        verify_deep,
     );
     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let stats = match stats {
@@ -122,6 +124,7 @@ pub fn bench_convert(
         "encode_ms": ms(timings.encode_ns.load(std::sync::atomic::Ordering::Relaxed)),
         "write_ms": ms(timings.write_ns.load(std::sync::atomic::Ordering::Relaxed)),
         "verify_ms": ms(timings.verify_ns.load(std::sync::atomic::Ordering::Relaxed)),
+        "verify_deep": verify_deep,
         "journal_ms": ms(timings.journal_ns.load(std::sync::atomic::Ordering::Relaxed)),
         "files_per_sec": if wall_ms > 0.0 {
             stats.converted as f64 / (wall_ms / 1000.0)

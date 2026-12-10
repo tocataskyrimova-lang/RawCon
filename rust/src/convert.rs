@@ -57,6 +57,80 @@ pub fn profile_sig(p: &Profile) -> String {
     format!("{}|q={}|le={:?}", p.id, p.quality, p.long_edge)
 }
 
+/// Fast output verification (ROADMAP В1-1): SOI/EOI markers + non-empty.
+/// The bytes were just produced by our own encoder in memory, so a full
+/// decode only re-proves what the marker check already covers at O(1).
+pub fn verify_jpeg_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 4 {
+        return Err("output too small to be a JPEG".into());
+    }
+    if bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err("missing SOI marker (FFD8)".into());
+    }
+    let n = bytes.len();
+    if bytes[n - 2] != 0xFF || bytes[n - 1] != 0xD9 {
+        return Err("missing EOI marker (FFD9): truncated output".into());
+    }
+    Ok(())
+}
+
+/// JPEG dimensions from the SOF segment header — no pixel decode (В1-1,
+/// used by assemble where width/height must be recorded in the DB).
+pub fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        // Find next marker prefix, skipping fill bytes.
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j] == 0xFF {
+            j += 1;
+        }
+        if j >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[j];
+        i = j + 1;
+        match marker {
+            // Standalone markers (no length field): TEM, RST0-7, SOI, EOI.
+            0x01 | 0xD0..=0xD9 => {
+                if marker == 0xD9 {
+                    return None; // EOI before any SOF
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if i + 1 >= bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+        );
+        if is_sof {
+            // payload: precision(1) height(2) width(2) ...
+            if i + 7 > bytes.len() {
+                return None;
+            }
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return Some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
 /// Per-stage timings collected during a conversion (ROADMAP В0-3 benchmark).
 /// Atomic accumulators: workers add in parallel, the reader sums them.
 #[derive(Default)]
@@ -246,7 +320,7 @@ pub fn convert_files(
     journal: &WorkJournal,
     progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Result<ConvertStats, String> {
-    convert_files_ctrl(source_root, files, profile, journal, progress, None, false, None)
+    convert_files_ctrl(source_root, files, profile, journal, progress, None, false, None, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -260,6 +334,8 @@ pub fn convert_files_ctrl(
     use_external_decoder: bool,
     // Optional per-stage timing collector (benchmark runs).
     timings: Option<&ConvertTimings>,
+    // В1-1: full-decode verification (diagnostic only; hot path is SOI/EOI).
+    verify_deep: bool,
 ) -> Result<ConvertStats, String> {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Mutex};
@@ -409,6 +485,7 @@ pub fn convert_files_ctrl(
             let control = control.clone();
             let external = external.clone();
             let timings = timings;
+            let verify_deep = verify_deep;
             let sig_ref = &sig;
             let tasks_ref = &tasks;
             scope.spawn(move || loop {
@@ -476,15 +553,26 @@ pub fn convert_files_ctrl(
                         return Err(e.to_string());
                     }
                     let t_written = t_stage.elapsed();
+                    // В1-1 fast verification (owner amendment): SOI/EOI
+                    // markers on the in-memory buffer, then confirm the
+                    // on-disk .tmp length matches before rename — this
+                    // catches a short write (e.g. disk-full) that the
+                    // marker check alone would miss. Deep mode additionally
+                    // full-decodes (diagnostics only, off by default).
                     let verified = (|| -> Result<u64, String> {
-                        let m = std::fs::metadata(&tmp).map_err(|e| e.to_string())?;
-                        if m.len() == 0 {
-                            return Err("empty output".into());
+                        verify_jpeg_bytes(&jpeg_bytes)?;
+                        let on_disk = std::fs::metadata(&tmp).map_err(|e| e.to_string())?.len();
+                        if on_disk != jpeg_bytes.len() as u64 {
+                            return Err(format!(
+                                "short write: .tmp has {on_disk} of {} bytes",
+                                jpeg_bytes.len()
+                            ));
                         }
-                        let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
-                        let v = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-                        let _ = v.dimensions();
-                        Ok(m.len())
+                        if verify_deep {
+                            let v = image::load_from_memory(&jpeg_bytes).map_err(|e| e.to_string())?;
+                            let _ = v.dimensions();
+                        }
+                        Ok(on_disk)
                     })();
                     let t_verified = t_stage.elapsed();
                     let out = match verified {
@@ -678,6 +766,24 @@ mod tests {
         std::fs::File::create(&f).unwrap().write_all(b"MZ").unwrap();
         assert_eq!(find_external_decoder_in(&dir), Some(f));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// В1-1: fast verification rejects truncated/empty/non-JPEG buffers and
+    /// the SOF parser reads dimensions without decoding pixels.
+    #[test]
+    fn fast_jpeg_verify_and_dimensions() {
+        let good = jpeg_bytes(64, 32);
+        assert!(verify_jpeg_bytes(&good).is_ok());
+        assert_eq!(jpeg_dimensions(&good), Some((64, 32)));
+        // Truncated (EOI cut off) must be rejected.
+        let mut trunc = good.clone();
+        trunc.truncate(trunc.len() - 2);
+        assert!(verify_jpeg_bytes(&trunc).is_err());
+        // Head-cut / garbage / empty likewise.
+        assert!(verify_jpeg_bytes(&good[2..]).is_err());
+        assert!(verify_jpeg_bytes(b"not a jpeg at all").is_err());
+        assert!(verify_jpeg_bytes(&[]).is_err());
+        assert_eq!(jpeg_dimensions(b"not a jpeg"), None);
     }
 
     /// P0-2: parallel external decodes must not share a temp file. The old
