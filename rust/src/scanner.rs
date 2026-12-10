@@ -88,23 +88,23 @@ pub fn strip_verbatim(p: &Path) -> PathBuf {
 }
 
 pub fn is_reparse_point(path: &Path) -> bool {
-    // Symlinks via std; junctions/reparse via Win32 attributes.
-    if path.is_symlink() {
-        return true;
-    }
+    // В1-6: one GetFileAttributesW per directory. Symlinks and junctions
+    // both carry FILE_ATTRIBUTE_REPARSE_POINT, so the extra
+    // `path.is_symlink()` probe (its own syscall) is redundant.
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+        };
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if attrs != windows_sys::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES
-            && attrs & 0x400 != 0
-        {
-            return true;
-        }
+        return attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     }
-    false
+    #[cfg(not(windows))]
+    {
+        path.is_symlink()
+    }
 }
 
 /// True for an organized `<shoot>/Img` dir (sibling `Оригиналы/` exists).
@@ -699,5 +699,37 @@ mod tests {
             }
         }
         assert_eq!(node.own_raw_count, 1);
+    }
+
+    /// В1-6 regression: a junction (reparse point) inside the scanned tree
+    /// must still be excluded after the single-GetFileAttributesW rewrite.
+    #[cfg(windows)]
+    #[test]
+    fn junction_dir_is_excluded_from_scan() {
+        let dir = std::env::temp_dir().join(format!("rawcon-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("target");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(target.join("DSC0001.ARW"), b"II*\x00\x08\x00\x00\x00").unwrap();
+        std::fs::write(real.join("DSC0002.ARW"), b"II*\x00\x08\x00\x00\x00").unwrap();
+        let link = dir.join("link");
+        use std::os::windows::process::CommandExt as _;
+        let st = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+            .creation_flags(0x0800_0000)
+            .status()
+            .expect("mklink");
+        assert!(st.success(), "mklink /J failed");
+        assert!(is_reparse_point(&link));
+        let res = scan_light(&dir, 90).expect("scan");
+        let rels: Vec<&str> = res.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(rels.contains(&"real/DSC0002.ARW"), "{rels:?}");
+        assert!(
+            !rels.iter().any(|r| r.starts_with("link/")),
+            "junction contents must not be scanned: {rels:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
