@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime};
 use walkdir::WalkDir;
 
 use crate::exif;
-use crate::identity::{make_photo_id_from_stat, stat_digest};
+use crate::identity::{make_photo_id_from_digest, stat_digest};
 
 pub const RAW_EXTS: &[&str] = &[".arw", ".cr2", ".cr3", ".dng", ".nef", ".raf", ".orf", ".rw2"];
 pub const RASTER_EXTS: &[&str] = &[".jpg", ".jpeg", ".tif", ".tiff"];
@@ -456,9 +456,11 @@ pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> 
                 if !cand.is_raw && meta.make.is_none() && meta.model.is_none() {
                     rejected.fetch_add(1, Ordering::Relaxed);
                 } else {
+                    // В1-7: one digest per file (photo_id derives from it).
+                    let digest = stat_digest(&cand.rel_path, cand.size, cand.mtime_ns);
                     let lf = LightFile {
-                        identity_key: stat_digest(&cand.rel_path, cand.size, cand.mtime_ns),
-                        photo_id: make_photo_id_from_stat(&cand.rel_path, cand.size, cand.mtime_ns),
+                        identity_key: digest.clone(),
+                        photo_id: make_photo_id_from_digest(&digest),
                         frame_number: extract_frame_number(&cand.path.file_name().unwrap().to_string_lossy()),
                         path: cand.path.clone(),
                         rel_path: cand.rel_path.clone(),

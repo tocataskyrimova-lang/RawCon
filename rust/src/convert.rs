@@ -293,6 +293,9 @@ pub fn convert_files_ctrl(
         }
     }
     for d in &out_dirs {
+        // В1-7: create output dirs once here; workers used to call
+        // create_dir_all per file.
+        let _ = std::fs::create_dir_all(d);
         if let Ok(rd) = std::fs::read_dir(d) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
@@ -428,7 +431,6 @@ pub fn convert_files_ctrl(
                 let task = &tasks_ref[idx];
                 let result = (|| -> Result<(u64, bool), String> {
                     let t_stage = Instant::now();
-                    std::fs::create_dir_all(task.out_path.parent().unwrap()).map_err(|e| e.to_string())?;
                     let meta = exif::extract_metadata(&task.src);
                     let decoded = decode_source(&task.src, &meta, external.as_deref())?;
                     let (dw, dh) = decoded.dimensions();

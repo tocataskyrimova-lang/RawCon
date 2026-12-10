@@ -16,8 +16,15 @@ pub fn stat_digest(relative_path: &str, file_size: u64, mtime_ns: i128) -> Strin
     blake_hex(format!("{relative_path}|{file_size}|{mtime_ns}").as_bytes())[..64].to_string()
 }
 
+#[allow(dead_code)] // kept as the canonical stat->id API (tests + parity reference)
 pub fn make_photo_id_from_stat(relative_path: &str, file_size: u64, mtime_ns: i128) -> String {
-    format!("PHO_{}", &stat_digest(relative_path, file_size, mtime_ns)[..16].to_uppercase())
+    make_photo_id_from_digest(&stat_digest(relative_path, file_size, mtime_ns))
+}
+
+/// Derive the photo id from an already-computed [`stat_digest`] (В1-7:
+/// callers that need both must not pay for the digest twice).
+pub fn make_photo_id_from_digest(digest: &str) -> String {
+    format!("PHO_{}", &digest[..16.min(digest.len())].to_uppercase())
 }
 
 pub fn make_frame_id(seed: &str) -> String {
@@ -46,5 +53,10 @@ mod tests {
         assert_ne!(a, make_photo_id_from_stat("2026/a/DSC2.ARW", 10, 5));
         assert!(a.starts_with("PHO_"));
         assert_eq!(stat_digest("x", 1, 2).len(), 64);
+        // В1-7: exactly the old algorithm, from a precomputed digest.
+        assert_eq!(
+            make_photo_id_from_digest(&stat_digest("2026/a/DSC1.ARW", 10, 5)),
+            a
+        );
     }
 }

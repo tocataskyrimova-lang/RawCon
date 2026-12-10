@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use image::GenericImageView as _;
 
 use crate::datetime;
-use crate::identity::{blake_hex_short, make_asset_id, make_frame_id, make_photo_id_from_stat, stat_digest};
+use crate::identity::{blake_hex_short, make_asset_id, make_frame_id, make_photo_id_from_digest, stat_digest};
 use crate::scanner::{Kind, LightFile, ScanOptions, scan_light_with};
 use crate::sessions::{AssocCand, associate};
 use crate::job::JobControl;
@@ -524,9 +524,8 @@ pub fn assemble(
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        c.photo_id = fast.unwrap_or_else(|| {
-            make_photo_id_from_stat(&c.volume_rel, c.file.size, c.file.mtime_ns)
-        });
+        // identity_digest was computed from the same (volume_rel, size, mtime).
+        c.photo_id = fast.unwrap_or_else(|| make_photo_id_from_digest(&c.identity_digest));
     }
 
     // Associations (frame linking).
