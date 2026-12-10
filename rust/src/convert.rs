@@ -467,9 +467,40 @@ pub fn convert_files_ctrl(
         stopped: AtomicBool::new(false),
         messages: Mutex::new(stats.error_messages.clone()),
     });
-    let journal_arc = Arc::new(Mutex::new(journal.reopen().map_err(|e| {
+    // В1-2: dedicated journal writer thread. Workers send ConversionMarks
+    // over a channel (no global lock held across SQL); the writer flushes
+    // in batches of 64 or every 250 ms — including while workers are
+    // paused — and once more when all senders drop (job end/stop), so a
+    // stopped job never loses marks for files already renamed into place.
+    let (journal_tx, journal_rx) = std::sync::mpsc::sync_channel::<crate::journal::ConversionMark>(4096);
+    let writer_journal = journal.reopen().map_err(|e| {
         format!("cannot reopen work journal for parallel conversion: {e}")
-    })?));
+    })?;
+    let journal_writer = std::thread::spawn(move || {
+        use std::sync::mpsc::RecvTimeoutError;
+        let mut buf: Vec<crate::journal::ConversionMark> = Vec::new();
+        let flush = |buf: &mut Vec<crate::journal::ConversionMark>| {
+            if !buf.is_empty() {
+                let _ = writer_journal.mark_conversions_done(buf);
+                buf.clear();
+            }
+        };
+        loop {
+            match journal_rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(mark) => {
+                    buf.push(mark);
+                    if buf.len() >= 64 {
+                        flush(&mut buf);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => flush(&mut buf),
+                Err(RecvTimeoutError::Disconnected) => {
+                    flush(&mut buf);
+                    break;
+                }
+            }
+        }
+    });
     let next_idx = Arc::new(AtomicUsize::new(0));
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -480,7 +511,7 @@ pub fn convert_files_ctrl(
     std::thread::scope(|scope| {
         for _wid in 0..workers {
             let counters = counters.clone();
-            let journal_arc = journal_arc.clone();
+            let journal_tx = journal_tx.clone();
             let next_idx = next_idx.clone();
             let control = control.clone();
             let external = external.clone();
@@ -583,12 +614,13 @@ pub fn convert_files_ctrl(
                                 .strip_prefix(source_root)
                                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                                 .unwrap_or_else(|_| task.out_path.to_string_lossy().replace('\\', "/"));
-                            {
-                                let j = journal_arc.lock().unwrap();
-                                let _ = j.mark_conversion_done(
-                                    &task.rel, task.size, task.mtime_ns, sig_ref, &out_rel, None,
-                                );
-                            }
+                            let _ = journal_tx.send(crate::journal::ConversionMark {
+                                relative_path: task.rel.clone(),
+                                size: task.size,
+                                mtime_ns: task.mtime_ns,
+                                profile_id: sig_ref.clone(),
+                                output_rel_path: out_rel,
+                            });
                             Ok((out_size, low_res))
                         }
                         Err(e) => {
@@ -652,6 +684,11 @@ pub fn convert_files_ctrl(
             });
         }
     });
+
+    // В1-2: all workers finished — drop the last sender and wait for the
+    // writer's final flush so every converted file is marked in the journal.
+    drop(journal_tx);
+    let _ = journal_writer.join();
 
     stats.converted = counters.converted.load(Ordering::Relaxed);
     stats.errors += counters.errors.load(Ordering::Relaxed);
@@ -755,6 +792,20 @@ mod tests {
         assert_eq!(parsed.model.as_deref(), Some("EOS R5"));
         assert_eq!(parsed.capture_time.as_deref(), Some("2026-01-15 10:00:00"));
         assert_eq!(parsed.orientation, 1);
+
+        // В1-2: with <64 files the writer flushes on job end — both files
+        // must be marked DONE in the journal after convert_files returns
+        // (this is what makes a resumed run skip them).
+        let sig = profile_sig(&spec);
+        for rel in ["a/DSC0001.ARW", "a/IMG001.jpg"] {
+            let p = root.join(rel);
+            let md = std::fs::metadata(&p).unwrap();
+            let mtime_ns = crate::scanner::mtime_ns_pub(&p);
+            assert!(
+                journal.is_conversion_done(rel, md.len(), mtime_ns, &sig).unwrap().is_some(),
+                "{rel} must be journal-marked after conversion"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
