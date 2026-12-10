@@ -1,12 +1,16 @@
 # RawCon — аудит кода и передача разработчику (handoff)
 
 Документ для аудита и эстафетного продолжения работ. Описывает фактическое
-состояние репозитория на момент написания (ветка `main`, после коммита
-`b425798` «двухфазное сканирование» и последующей чистки мёртвого кода),
-проверенные возможности, известные ограничения и приоритизированный план
-улучшений. Сопутствующие документы: `docs/CONCEPT_PRESENTATION.md` (концепция
-и презентация), `docs/REUSE_MAP.md` (карта переиспользования модулей PHOTON),
-`RawCon_концепт.md` (исходный концепт в корне).
+состояние репозитория на финальный коммит цикла `d381184` (тег
+`audit-2026-12-10`, ветка `main`): Волны 0–4 по `docs/ROADMAP.md` выполнены
+полностью (фундамент и `bench`-инструмент, скорость конвейера, скорость
+интерфейса, редизайн Darkroom/Light Table, CI + smoke-тест, разбиение
+`web.rs` на модули, заморозка Python-версии в `reference/`). Ниже —
+проверенные возможности, оставшиеся известные ограничения и живой бэклог
+(закрытые пункты §10 помечены с коммитами). Сопутствующие документы:
+`docs/CONCEPT.md` (актуальный концепт v2), `docs/ROADMAP.md` (план и DoD),
+`docs/CONCEPT_PRESENTATION.md` (презентация исходного концепта),
+`docs/REUSE_MAP.md` (карта переиспользования модулей PHOTON).
 
 ---
 
@@ -46,14 +50,15 @@ RawCon — трёхстадийный конвейер разбора фотоа
 
 ## 2. Состав репозитория
 
-Трекается ~65 файлов. Рабочая директория после чистки от артефактов — около
-4 МБ (без `.git` и корневого `rawcon.exe`). Артефакты сборки (`rust/target/`,
-`dist/`, `build/`, `.venv/`, `__pycache__/`) в `.gitignore` и в репозиторий
-не попадают; корневой `rawcon.exe` — поставляемый бинарь, тоже в ignore.
+Трекается 83 файла (83 — по `git ls-files` на `d381184`). Рабочая директория
+после чистки от артефактов (`rust/target/` удалён) — только исходники и
+корневой `rawcon.exe` (поставляемый бинарь, в `.gitignore`). Артефакты
+сборки (`rust/target/`, `dist/`, `build/`, `.venv/`, `__pycache__/`) в
+`.gitignore` и в репозиторий не попадают.
 
 | Часть | Строк (оценка) | Назначение |
 |---|---|---|
-| `rust/src/*.rs` + `web/index.html` | ~6 900 | Основной продукт: CLI + Web UI + конвейер |
+| `rust/src/**/*.rs` + `web/index.html`, `rust/tests/smoke.rs` | ~9 700 + ~240 | Основной продукт: CLI + Web UI + конвейер, сквозной smoke |
 | `reference/rawcon/**` (Python) | ~5 800 | Замороженный справочник алгоритмов (В4-4а) |
 
 ## 3. Карта модулей Rust (`rust/src/`)
@@ -61,14 +66,19 @@ RawCon — трёхстадийный конвейер разбора фотоа
 | Файл | Ответственность | Ключевые точки |
 |---|---|---|
 | `main.rs` | Точка входа: clap CLI, запуск Web UI, single-instance (named mutex), `AttachConsole` для CLI из терминала | `Cli`, `Cmd`, `run()`, `run_ui()` |
-| `web.rs` | Встроенный std-only HTTP-сервер (без внешних крейтов), маршрутизация API, фоновые job'ы с паузой/стопом, `snapshot()` прогресса (включая `phase`, `partial_tree`, `job_seq`) | `handle_client`, `start_job`, `handle_scan/convert/organize/assemble/search` |
-| `web/index.html` | Весь фронтенд (4 вкладки), вшит через `include_str!` | `pollJob()`, дерево Стадии 1, лайтбокс |
-| `scanner.rs` | Двухфазное сканирование: Фаза 1 — инвентаризация по `DirEntry::metadata()` + дерево RAW сразу; Фаза 2 — параллельное чтение EXIF (пул ≤4), агрегация камер | `scan_light_with`, `ScanOptions.on_tree_ready`, `build_raw_tree` |
+| `web/mod.rs` | Публичное API Web UI: `bind()`, `serve_listener()` (поток на соединение, принятый сокет — блокирующий), `open_browser()`, реэкспорт `AppState`; index.html вшивается здесь (`include_str!("index.html")`), версия — из `build.rs`-штампа | `bind`, `serve_listener`, `index_html` |
+| `web/http.rs` | HTTP-транспорт (std-only): парсинг запросов, keep-alive-флаг соединения (`thread_local`), ответы с `Connection: keep-alive/close`, graceful drain-on-close, percent-decode | `read_request`, `respond_full`, `KEEP_ALIVE` |
+| `web/jobs.rs` | Состояние и фоновые задачи: `AppState` (job, control, кэш DB-соединения, in-memory fallback миниатюр), `JobInfo`, `snapshot()` прогресса (включая `phase_elapsed_sec`, `exif_fallback_1mb`, `job_seq`), `start_job` с `catch_unwind` | `AppState::snapshot`, `start_job` |
+| `web/routes.rs` | Диспетчер: keep-alive цикл одного соединения → маршруты API; `/` отдаёт index.html с подставленной версией | `handle_client` |
+| `web/api/*.rs` | Обработчики эндпоинтов по стадиям: `scan.rs`, `convert.rs`, `organize.rs`, `assemble.rs`, `search.rs` (+ постраничные фото съёмки), `archive.rs` (state/image/thumb/open-original); общие хелперы — в `api/mod.rs` | `handle_search`, `handle_session_photos`, `handle_thumb` |
+| `web/index.html` | Весь фронтенд (4 вкладки, Darkroom-редизайн Волны 3), вшит через `include_str!` | `pollJob()`, дерево Стадии 1, Loupe с филмстрипом |
+| `scanner.rs` | Двухфазное сканирование: Фаза 1 — параллельная инвентаризация по верхнеуровневым сегментам + линейное дерево RAW сразу; Фаза 2 — параллельное чтение EXIF, адаптивный пул по типу носителя (removable ≤2, fixed ≤8, `--scan-threads`), агрегация камер | `scan_light_with`, `ScanOptions.on_tree_ready`, `build_raw_tree` |
 | `exif.rs` | Собственный TIFF/EXIF-парсер (JPEG APP1 и прямые TIFF/RAW), быстрый head 64 КБ с фолбэком на 1 МБ при `truncated`, извлечение наибольшего embedded JPEG (SubIFD/CR2 strips), запись EXIF в выходной JPEG | `extract_metadata`, `parse_metadata_bytes`, `extract_embedded_jpeg`, `inject_into_jpeg` |
-| `convert.rs` | Стадия 1: параллельная конверсия в `Img/` с журналом, tmp→verify→rename, внешний декодер (`dcraw_emu.exe`/`darktable-cli.exe` рядом с exe), счётчик low-res превью | `convert_files_ctrl` |
+| `convert.rs` | Стадия 1: параллельная конверсия в `Img/`, tmp→fast-verify (SOI/EOI + длина `.tmp` сверяется с буфером; `--verify-deep` — опциональный полный декод)→rename, записи журнала — писательским потоком батчами по 64/250 мс, внешний декодер (`dcraw_emu.exe`/`darktable-cli.exe` рядом с exe, уникальные tmp на вызов), счётчик low-res превью | `convert_files_ctrl`, `verify_jpeg_bytes` |
 | `organize.rs` | Стадия 2: построение и персистентное выполнение плана переноса, same-volume проверка, чистка пустых папок, resume | `Organizer::build_plan_persist`, `execute_plan_ctrl` |
-| `assemble.rs` | Стадия 3: схема БД, регистрация фото по stat-идентичности, сессии (кластеризация по gap), копирование Img в `PHOTO/`, `session.json`, деплой exe | `assemble`, `open_db`, `deploy_portable` |
-| `journal.rs` | Рабочий журнал `.photon_work.sqlite`: конверсии и move-plan | `WorkJournal` |
+| `assemble.rs` | Стадия 3: схема БД, регистрация фото по stat-идентичности, сессии (кластеризация по gap), копирование Img в `PHOTO/` с быстрой verify (маркеры + длина копии, размеры из SOF), `session.json`, деплой exe с обновлением устаревшей копии (`deploy_action`) | `assemble`, `deploy_from` |
+| `bench.rs` | Измерительный инструмент (В0-3): `bench scan/convert/gen` — тайминги по фазам/стадиям в JSON, детерминированный генератор библиотеки | `bench_scan`, `bench_convert`, `bench_gen` |
+| `journal.rs` | Рабочий журнал `.photon_work.sqlite` (WAL + `synchronous=NORMAL`): конверсии (батч-запись `mark_conversions_done`) и move-plan | `WorkJournal`, `ConversionMark` |
 | `sessions.rs` | Ассоциации RAW+JPEG в кадры и кластеризация съёмок | `associate`, `cluster_sorted` |
 | `identity.rs` | Stat-идентичность и генераторы ID (`PHO_…`, `FRM_…`, `AST_…`) | `stat_digest` |
 | `datetime.rs` | Парсинг/форматирование дат EXIF, epoch-конверсии | `parse_dt`, `normalize_exif_dt` |

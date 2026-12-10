@@ -13,6 +13,30 @@ use std::process::{Child, Command};
 
 const EXE: &str = env!("CARGO_BIN_EXE_rawcon");
 
+/// Percent-encode a query value (spaces, `&`, `=`, non-ASCII, …) so paths
+/// stay a single token on the request line even on Windows profiles whose
+/// user directory contains spaces. Drive letter, `:` and backslashes are
+/// kept literal — the server's percent-decoder passes them through.
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b':'
+            | b'\\'
+            | b'/' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn run(args: &[&str]) -> (bool, serde_json::Value) {
     let out = Command::new(EXE)
         .args(args)
@@ -156,12 +180,8 @@ fn smoke_pipeline_end_to_end() {
         .current_dir(&node)
         .spawn()
         .expect("spawn ui");
-    let (code, resp) = http(
-        port,
-        "GET",
-        &format!("/api/search?db_root={}", node.display()),
-        None,
-    );
+    let node_q = pct_encode(&node.display().to_string());
+    let (code, resp) = http(port, "GET", &format!("/api/search?db_root={node_q}"), None);
     assert_eq!(code, 200, "search: {resp}");
     let body: serde_json::Value =
         serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
@@ -176,10 +196,7 @@ fn smoke_pipeline_end_to_end() {
     let (code, resp) = http(
         port,
         "GET",
-        &format!(
-            "/api/session/{sid}/photos?db_root={}&limit=5",
-            node.display()
-        ),
+        &format!("/api/session/{sid}/photos?db_root={node_q}&limit=5"),
         None,
     );
     assert_eq!(code, 200, "session photos: {resp}");
@@ -196,7 +213,7 @@ fn smoke_pipeline_end_to_end() {
     let (code, resp) = http(
         port,
         "GET",
-        &format!("/api/thumb?db_root={}&photo_id={pid}", node.display()),
+        &format!("/api/thumb?db_root={node_q}&photo_id={pid}"),
         None,
     );
     assert_eq!(code, 200, "thumb: {}", &resp[..resp.len().min(200)]);
