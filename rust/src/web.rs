@@ -50,6 +50,9 @@ pub struct AppState {
     pub db_root: Mutex<PathBuf>,
     /// RAW tree published after scan Phase 1, before EXIF reading finishes.
     pub partial_tree: Mutex<Option<serde_json::Value>>,
+    /// In-memory thumbnail fallback when `<db_root>/.photon/thumbs/` is not
+    /// writable (read-only media); bounded crudely (cleared at 256 entries).
+    pub thumb_mem: Mutex<std::collections::HashMap<String, Vec<u8>>>,
 }
 
 impl AppState {
@@ -62,6 +65,7 @@ impl AppState {
             control: Mutex::new(None),
             db_root: Mutex::new(db_root),
             partial_tree: Mutex::new(None),
+            thumb_mem: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -357,6 +361,10 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+    respond_full(stream, code, ctype, body, "")
+}
+
+fn respond_full(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], extra_headers: &str) -> std::io::Result<()> {
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",
@@ -365,8 +373,9 @@ fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::
         500 => "Internal Server Error",
         _ => "OK",
     };
+    let extra = if extra_headers.is_empty() { String::new() } else { format!("{extra_headers}\r\n") };
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -598,6 +607,7 @@ fn handle_client(mut stream: TcpStream, state: &Arc<AppState>, shutdown: &Arc<At
         ("POST", "/api/assemble") => handle_assemble(&mut stream, state, &req.body),
         ("GET", "/api/search") => handle_search(&mut stream, state, &req.query),
         ("GET", "/api/image") => handle_image(&mut stream, state, &req.query),
+        ("GET", "/api/thumb") => handle_thumb(&mut stream, state, &req.query),
         ("POST", "/api/open-original") => handle_open_original(&mut stream, state, &req.body),
         _ => respond_json(&mut stream, 404, &err_json("not found")),
     }
@@ -1062,6 +1072,104 @@ fn handle_search(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<
     }))
 }
 
+/// Cache key for a thumbnail: derivative identity + size, so a regenerated
+/// derivative never serves the stale thumbnail (В2-1).
+fn thumb_key(photo_id: &str, derivative_id: i64, file_size: i64) -> String {
+    let clean: String = photo_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    format!("{clean}_{derivative_id}_{file_size}")
+}
+
+fn thumb_cache_path(root: &Path, key: &str) -> PathBuf {
+    root.join(".photon").join("thumbs").join(format!("{key}.jpg"))
+}
+
+/// В2-1: 420px JPEG thumbnail with disk cache (<db_root>/.photon/thumbs/)
+/// and an in-memory fallback for read-only roots. The archive grid must
+/// never pull full-size derivatives (500 frames ≈ 250 MB before this).
+fn handle_thumb(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<String, String>) -> std::io::Result<()> {
+    let root = resolve_db_root(state, query);
+    let Some(photo_id) = query.get("photo_id") else {
+        return respond_json(stream, 400, &err_json("photo_id is required"));
+    };
+    let Some(conn) = open_readonly_db(&root) else {
+        return respond_json(stream, 404, &err_json("database not found"));
+    };
+    let row: Option<(i64, String, i64)> = conn
+        .query_row(
+            "SELECT derivative_id, relative_path, file_size FROM derivatives WHERE photo_id=?1 ORDER BY derivative_id LIMIT 1",
+            params![photo_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some((derivative_id, rel, file_size)) = row else {
+        return respond_json(stream, 404, &err_json("no derivative for photo"));
+    };
+    let key = thumb_key(photo_id, derivative_id, file_size);
+    let cache_headers = format!("Cache-Control: public, max-age=86400\r\nETag: \"{key}\"");
+
+    if let Ok(mem) = state.thumb_mem.lock() {
+        if let Some(bytes) = mem.get(&key) {
+            return respond_full(stream, 200, "image/jpeg", bytes, &cache_headers);
+        }
+    }
+    let cache_file = thumb_cache_path(&root, &key);
+    if let Ok(bytes) = std::fs::read(&cache_file) {
+        return respond_full(stream, 200, "image/jpeg", &bytes, &cache_headers);
+    }
+
+    let file = root.join(&rel);
+    let original = match std::fs::read(&file) {
+        Ok(b) => b,
+        Err(_) => return respond_json(stream, 404, &err_json("derivative file missing")),
+    };
+    // Decode + downscale; formats the image crate cannot decode (JXL/AVIF
+    // derivatives) fall back to serving the original bytes untouched.
+    let thumb: Option<Vec<u8>> = (|| {
+        use image::GenericImageView as _;
+        let img = image::load_from_memory(&original).ok()?;
+        let (w, h) = img.dimensions();
+        let long = w.max(h);
+        let resized = if long > 420 {
+            let scale = 420.0 / long as f64;
+            let nw = ((w as f64 * scale).round() as u32).max(1);
+            let nh = ((h as f64 * scale).round() as u32).max(1);
+            img.resize(nw, nh, image::imageops::FilterType::Lanczos3)
+        } else {
+            img
+        };
+        let mut cur = std::io::Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 82);
+        enc.encode_image(&resized).ok()?;
+        Some(cur.into_inner())
+    })();
+    let (bytes, ctype) = match thumb {
+        Some(b) => {
+            // Best-effort disk cache via tmp+rename; read-only roots fall
+            // back to the bounded in-memory cache below.
+            if let Some(parent) = cache_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+                let tmp = parent.join(format!("{key}.jpg.tmp"));
+                if std::fs::write(&tmp, &b).is_ok() {
+                    let _ = std::fs::rename(&tmp, &cache_file);
+                }
+            }
+            if let Ok(mut mem) = state.thumb_mem.lock() {
+                if mem.len() >= 256 {
+                    mem.clear();
+                }
+                mem.insert(key.clone(), b.clone());
+            }
+            (b, "image/jpeg")
+        }
+        None => (original, "application/octet-stream"),
+    };
+    respond_full(stream, 200, ctype, &bytes, &cache_headers)
+}
+
 fn handle_image(stream: &mut TcpStream, state: &Arc<AppState>, query: &HashMap<String, String>) -> std::io::Result<()> {
     let root = resolve_db_root(state, query);
     let Some(photo_id) = query.get("photo_id") else {
@@ -1183,6 +1291,76 @@ mod tests {
 
         let (code3, _) = http_get(port, "/");
         assert_eq!(code3, 200);
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn http_get_bytes(port: u16, path: &str) -> (u16, String, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).unwrap();
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").expect("header end");
+        let head = String::from_utf8_lossy(&resp[..split]).to_string();
+        let code: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        (code, head, resp[split + 4..].to_vec())
+    }
+
+    /// В2-1: /api/thumb serves a ≤420px JPEG, caches it on disk under
+    /// .photon/thumbs/, and sends cache headers.
+    #[test]
+    fn thumb_endpoint_downscales_and_caches() {
+        let dir = std::env::temp_dir().join(format!("rawcon-thumb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photon = dir.join(".photon");
+        std::fs::create_dir_all(&photon).unwrap();
+        // 800x400 derivative (twice the thumb budget).
+        let deriv_dir = dir.join("PHOTO").join("s1");
+        std::fs::create_dir_all(&deriv_dir).unwrap();
+        let img = image::RgbImage::from_fn(800, 400, |x, y| {
+            image::Rgb([((x * 7) % 256) as u8, ((y * 11) % 256) as u8, 128])
+        });
+        let mut cur = std::io::Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 90);
+        enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+        let jpeg = cur.into_inner();
+        std::fs::write(deriv_dir.join("x.jpg"), &jpeg).unwrap();
+        {
+            let conn = Connection::open(photon.join("photon.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE derivatives (derivative_id INTEGER PRIMARY KEY, photo_id TEXT NOT NULL, relative_path TEXT NOT NULL, file_size INTEGER NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO derivatives VALUES (7, 'PHO_TEST', 'PHOTO/s1/x.jpg', ?1)",
+                params![jpeg.len() as i64],
+            )
+            .unwrap();
+        }
+
+        let (listener, port) = bind(0).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AppState::new(dir.clone()));
+        let sd = shutdown.clone();
+        let handle = std::thread::spawn(move || serve_listener(listener, state, sd));
+
+        let (code, head, body) = http_get_bytes(port, "/api/thumb?photo_id=PHO_TEST");
+        assert_eq!(code, 200, "{head}");
+        assert!(head.to_lowercase().contains("content-type: image/jpeg"), "{head}");
+        assert!(head.contains("ETag:"), "{head}");
+        assert_eq!(
+            crate::convert::jpeg_dimensions(&body),
+            Some((420, 210)),
+            "long edge must be capped at 420"
+        );
+        let cache = thumb_cache_path(&dir, &thumb_key("PHO_TEST", 7, jpeg.len() as i64));
+        assert!(cache.exists(), "disk cache file must be created: {cache:?}");
+        // Second hit comes back identical (cache path).
+        let (code2, _, body2) = http_get_bytes(port, "/api/thumb?photo_id=PHO_TEST");
+        assert_eq!(code2, 200);
+        assert_eq!(body, body2);
+
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
         let _ = std::fs::remove_dir_all(&dir);

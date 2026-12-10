@@ -694,7 +694,7 @@ async function doSearch() {
     if (s.cover_photo_id) {
       const img = document.createElement("img");
       img.className = "cover";
-      img.src = "/api/image?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(s.cover_photo_id);
+      img.src = "/api/thumb?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(s.cover_photo_id);
       d.appendChild(img);
     }
     const body = document.createElement("div");
@@ -744,7 +744,7 @@ function renderSession(s) {
   currentPhotos.forEach((p, i) => {
     const fig = document.createElement("figure");
     const img = document.createElement("img");
-    img.src = "/api/image?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id);
+    img.src = "/api/thumb?db_root=" + dbParam() + "&photo_id=" + encodeURIComponent(p.photo_id);
     img.addEventListener("click", () => openPhoto(i));
     const cap = document.createElement("figcaption");
     const nameDiv = document.createElement("div");
