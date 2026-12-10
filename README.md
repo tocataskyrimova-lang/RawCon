@@ -3,6 +3,8 @@
 Новый трёхстадийный конвейер поверх ядра PHOTON ARCHIVE
 (см. `docs/CONCEPT_PRESENTATION.md`, карта переиспользования —
 `docs/REUSE_MAP.md`, исходный концепт — `RawCon_концепт.md`).
+Аудит кода, карта модулей, контракты и план улучшений для следующего
+разработчика — `docs/AUDIT.md`.
 
 ```text
 Стадия 1  Диск → лёгкий скан (без SHA) + выборочная конверсия в <dir>/Img/
@@ -15,7 +17,7 @@
 ```powershell
 cd C:\PHOTON_PILOT\RawCon
 python -m pip install -e .            # или: set PYTHONPATH=src
-python app.py                         # мастер (нужен PySide6)
+python app.py                         # главное окно, 4 вкладки (нужен PySide6)
 python app.py cli --help              # CLI стадий
 ```
 
@@ -37,7 +39,7 @@ python app.py cli assemble --source D:\2026 --target E:\RawCon
 ## Нативный бинарь на Rust (без Python)
 
 `rust/` — тот же конвейер Стадий 1–3 одним самодостаточным `rawcon.exe`
-(~3,3 МБ, Python для запуска не нужен):
+(~3,6 МБ, Python для запуска не нужен):
 
 ```powershell
 cd rust
@@ -58,5 +60,6 @@ PHOTON: `dist\RawCon\RawCon.exe` + `runtime\` + `.photon\photon.db` (иници�
 ## Тесты
 
 ```powershell
-python -m unittest discover -s tests -v
+python -m unittest discover -s tests -v   # Python: 20 тестов
+cd rust; cargo test                       # Rust: 17 тестов, сборка без предупреждений
 ```

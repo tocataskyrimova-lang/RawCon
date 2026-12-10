@@ -37,8 +37,6 @@ class TestOrganizerResume(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             root = Path(td) / "src"
             t10 = datetime(2026, 1, 15, 10, 0)
-            t1030 = datetime(2026, 1, 15, 10, 30)
-            t13 = datetime(2026, 1, 15, 13, 0)
             make_raw(root / "x" / "DSC0001.ARW", dt=t10)
             make_jpg(root / "x" / "DSC0001.jpg", dt_str="2026:01:15 10:00:00")
             make_jpg(root / "x" / "DSC0002.jpg", dt_str="2026:01:15 10:30:00")

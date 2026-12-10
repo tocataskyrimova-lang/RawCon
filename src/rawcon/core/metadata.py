@@ -97,7 +97,7 @@ def _tags_via_exifread(path: Path) -> dict:
 def _tags_via_pillow(path: Path) -> dict:
     """Fallback: map IFD0 + ExifIFD tags to exifread-style names."""
     from PIL import Image
-    from PIL.ExifTags import GPSTAGS, TAGS
+    from PIL.ExifTags import TAGS
 
     out: dict = {}
     with Image.open(path) as im:

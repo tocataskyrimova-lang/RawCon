@@ -26,14 +26,10 @@ pub struct WorkJournal {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct MoveRow {
-    pub plan_id: String,
     pub seq: i64,
     pub src_path: String,
     pub dst_path: String,
-    pub kind: String,
-    pub status: String,
 }
 
 impl WorkJournal {
@@ -115,19 +111,6 @@ impl WorkJournal {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn conversion_profile_for_output(&self, output_rel_path: &str) -> Option<String> {
-        self.conn
-            .query_row(
-                "SELECT profile_id FROM conversions WHERE output_rel_path=? ORDER BY updated_at DESC LIMIT 1",
-                params![output_rel_path],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-    }
-
     pub fn new_plan_id() -> String {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -153,12 +136,9 @@ impl WorkJournal {
 
     fn row_to_move(r: &rusqlite::Row) -> rusqlite::Result<MoveRow> {
         Ok(MoveRow {
-            plan_id: r.get("plan_id")?,
             seq: r.get("seq")?,
             src_path: r.get("src_path")?,
             dst_path: r.get("dst_path")?,
-            kind: r.get("kind")?,
-            status: r.get("status")?,
         })
     }
 

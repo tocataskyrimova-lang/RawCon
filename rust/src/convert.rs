@@ -103,6 +103,9 @@ fn decode_with_external(src: &Path, exe: &Path) -> Option<DynamicImage> {
         .unwrap_or_default();
     if name.contains("dcraw") {
         // Develop to 8-bit TIFF (NOT -e, which only extracts the preview).
+        // NOTE(relay): tmp name is keyed only by pid — with parallel workers
+        // (up to 8) concurrent external decodes can collide on this path.
+        // Make it unique per call (nanos/counter) before relying on this.
         let tmp = std::env::temp_dir().join(format!("rawcon_dcraw_{}.tif", std::process::id()));
         let mut cmd = std::process::Command::new(exe);
         no_window(&mut cmd);
@@ -121,6 +124,7 @@ fn decode_with_external(src: &Path, exe: &Path) -> Option<DynamicImage> {
         return img;
     }
     if name.contains("darktable") {
+        // NOTE(relay): same pid-only tmp-name collision risk as dcraw above.
         let tmp = std::env::temp_dir().join(format!(
             "rawcon_dt_{}.jpg",
             std::process::id()
@@ -194,7 +198,7 @@ fn decode_source(
     image::open(src).map_err(|e| e.to_string())
 }
 
-#[allow(dead_code)] // kept as the no-control convenience wrapper (used by tests)
+#[cfg(test)] // no-control convenience wrapper, used only by unit tests
 pub fn convert_files(
     source_root: &Path,
     files: &[PathBuf],

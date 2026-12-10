@@ -12,7 +12,7 @@ use image::GenericImageView as _;
 
 use crate::datetime;
 use crate::identity::{blake_hex_short, make_asset_id, make_frame_id, make_photo_id_from_stat, stat_digest};
-use crate::scanner::{Kind, LightFile, ScanOptions, is_organized_img_dir, scan_light_with};
+use crate::scanner::{Kind, LightFile, ScanOptions, scan_light_with};
 use crate::sessions::{AssocCand, associate};
 use crate::job::JobControl;
 use crate::volume::{inspect_path_volume, register_or_match};
@@ -965,13 +965,6 @@ fn write_session_manifest(conn: &Connection, target_root: &Path, session_id: &st
         dir.join("session.json"),
         serde_json::to_string_pretty(&payload).unwrap_or_default(),
     );
-}
-
-// Keep is_organized_img_dir referenced (used by the walk pruning logic in
-// scanner; assembler relies on scan_light_with(include_organized_img=true)).
-#[allow(dead_code)]
-fn _unused(_p: &Path) -> bool {
-    is_organized_img_dir(_p)
 }
 
 #[cfg(test)]

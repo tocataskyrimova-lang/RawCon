@@ -19,7 +19,7 @@ mod sessions;
 mod volume;
 mod web;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -362,6 +362,3 @@ fn run(cmd: Cmd) -> i32 {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _p(_: &Path) {}

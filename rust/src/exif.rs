@@ -363,7 +363,7 @@ fn parse_metadata_bytes_trunc(data: &[u8]) -> (Option<Meta>, bool) {
     parse_tiff_trunc(data)
 }
 
-#[allow(dead_code)] // convenience wrapper used by unit tests
+#[cfg(test)] // convenience wrapper used by unit tests
 fn parse_tiff(data: &[u8]) -> Option<Meta> {
     parse_tiff_trunc(data).0
 }

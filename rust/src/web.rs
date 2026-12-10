@@ -148,6 +148,9 @@ impl AppState {
             end.duration_since(t).as_secs_f64()
         });
         // Activity rate: converted files for Stage 1, items done for other jobs.
+        // NOTE(relay): elapsed runs from job start, so for two-phase scans fps
+        // blends inventory time in — it is a whole-job average, not the
+        // Phase-2-only rate (improvement: stamp phase-2 start separately).
         let activity = if eff_converted > 0 { eff_converted } else { eff_done };
         let fps = match elapsed {
             Some(e) if e > 0.0 && activity > 0 => activity as f64 / e,
@@ -457,6 +460,10 @@ where
     std::thread::spawn(move || {
         let st = state.clone();
         let ctrl = control.clone();
+        // NOTE(relay): catch_unwind only works with panic=unwind. The release
+        // profile sets panic="abort" (Cargo.toml), so in release builds a job
+        // panic aborts the whole process instead of landing here — decide one
+        // strategy (see docs/AUDIT.md backlog P0-1) before adding panicky code.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(st.clone(), ctrl)));
         let mapped = match result {
             Ok(r) => r,

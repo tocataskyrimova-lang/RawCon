@@ -622,8 +622,6 @@ if _HAS_QT:
             worker.start()
 
         def _run_with(self, resume: bool) -> None:
-            if resume:
-                work_plan = None
             src = self._source()
             gap = self.sp_gap.value()
 

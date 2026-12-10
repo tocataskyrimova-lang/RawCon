@@ -621,6 +621,9 @@ $("btnPreview").addEventListener("click", async () => {
   const tb = $("planBody");
   tb.innerHTML = "";
   (r.shoots || []).forEach(s => {
+    // NOTE(relay): items are matched to shoots by destination substring —
+    // fragile if one shoot id ever appears inside another path. Prefer a
+    // rel_dir field from the API (see docs/AUDIT.md backlog P1-3).
     const needle = s.rel_dir.split("/").pop();
     const its = items.filter(i => i.dst.includes(needle));
     const tr = document.createElement("tr");

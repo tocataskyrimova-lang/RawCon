@@ -450,11 +450,4 @@ impl Organizer {
             "stopped": control.as_ref().map(|c| c.is_stopped()).unwrap_or(false),
         })
     }
-
-    #[allow(dead_code)]
-    pub fn unfinished(&self) -> Option<serde_json::Value> {
-        let pid = self.journal.unfinished_plan_id()?;
-        let (total, moved) = self.journal.plan_stats(&pid);
-        Some(serde_json::json!({"plan_id": pid, "total": total, "moved": moved, "pending": total - moved}))
-    }
 }

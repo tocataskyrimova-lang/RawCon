@@ -50,7 +50,7 @@ def convert_raster_to_srgb(im):
     Ported from QuickCompressService.convert_raster_to_srgb (the main
     PHOTON publisher lacked both steps).
     """
-    from PIL import Image, ImageCms, ImageOps
+    from PIL import ImageCms, ImageOps
 
     im = ImageOps.exif_transpose(im)
     if im.mode not in ("RGB", "RGBA", "L"):

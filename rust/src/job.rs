@@ -24,10 +24,6 @@ impl JobControl {
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
-    #[allow(dead_code)]
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
-    }
     pub fn set_paused(&self, v: bool) {
         self.paused.store(v, Ordering::Relaxed);
     }
