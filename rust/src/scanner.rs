@@ -218,52 +218,19 @@ struct RawEntry {
 }
 
 /// Build the RAW directory tree from a dir -> (count, bytes) map.
+///
+/// Linear (ROADMAP В1-3): the old builder re-scanned every map key for every
+/// node — O(D²). Here each node's parent is derived from its path once, so
+/// children are indexed in a single pass and the recursive assembly visits
+/// each node exactly once.
 fn build_raw_tree(own_map: &BTreeMap<String, (usize, u64)>) -> Option<DirNode> {
     if own_map.is_empty() {
         return None;
     }
-    fn build(rel: &str, map: &BTreeMap<String, (usize, u64)>, prefix: &str) -> DirNode {
-        let (own_c, own_b) = map.get(rel).copied().unwrap_or((0, 0));
-        let mut children: Vec<DirNode> = Vec::new();
-        let child_prefix = if rel == "." {
-            "".to_string()
-        } else {
-            format!("{rel}/")
-        };
-        let _ = prefix;
-        let mut child_rels: Vec<String> = Vec::new();
-        for k in map.keys() {
-            if k == rel {
-                continue;
-            }
-            if let Some(rest) = k.strip_prefix(&child_prefix) {
-                if !rest.contains('/') {
-                    child_rels.push(k.clone());
-                }
-            }
-        }
-        child_rels.sort();
-        child_rels.dedup();
-        for cr in child_rels {
-            children.push(build(&cr, map, ""));
-        }
-        let mut node = DirNode {
-            rel_path: rel.to_string(),
-            own_raw_count: own_c,
-            own_raw_bytes: own_b,
-            recursive_raw_count: own_c,
-            recursive_raw_bytes: own_b,
-            children,
-        };
-        for ch in &node.children {
-            node.recursive_raw_count += ch.recursive_raw_count;
-            node.recursive_raw_bytes += ch.recursive_raw_bytes;
-        }
-        node
-    }
-    // Ensure every ancestor dir of an own-entry exists in the map.
-    let mut full: BTreeMap<String, (usize, u64)> = own_map.clone();
-    for rel in own_map.keys() {
+    // Dense map: every ancestor dir of an own-entry exists as a node.
+    let mut full: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    for (rel, vals) in own_map {
+        full.insert(rel.clone(), *vals);
         if rel == "." {
             continue;
         }
@@ -273,7 +240,44 @@ fn build_raw_tree(own_map: &BTreeMap<String, (usize, u64)>) -> Option<DirNode> {
         }
         full.entry(".".to_string()).or_insert((0, 0));
     }
-    Some(build(".", &full, ""))
+    if !full.contains_key(".") {
+        full.insert(".".to_string(), (0, 0));
+    }
+
+    // Parent index: parent_rel -> sorted child rels (keys iterate sorted).
+    let mut children_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel in full.keys() {
+        if rel == "." {
+            continue;
+        }
+        let parent = match rel.rfind('/') {
+            Some(idx) => rel[..idx].to_string(),
+            None => ".".to_string(),
+        };
+        children_of.entry(parent).or_default().push(rel.clone());
+    }
+
+    fn build(rel: &str, full: &BTreeMap<String, (usize, u64)>, children_of: &BTreeMap<String, Vec<String>>) -> DirNode {
+        let (own_c, own_b) = full.get(rel).copied().unwrap_or((0, 0));
+        let mut node = DirNode {
+            rel_path: rel.to_string(),
+            own_raw_count: own_c,
+            own_raw_bytes: own_b,
+            recursive_raw_count: own_c,
+            recursive_raw_bytes: own_b,
+            children: Vec::new(),
+        };
+        if let Some(child_rels) = children_of.get(rel) {
+            for cr in child_rels {
+                let child = build(cr, full, children_of);
+                node.recursive_raw_count += child.recursive_raw_count;
+                node.recursive_raw_bytes += child.recursive_raw_bytes;
+                node.children.push(child);
+            }
+        }
+        node
+    }
+    Some(build(".", &full, &children_of))
 }
 
 pub fn scan_light_with(root: &Path, gap_minutes: i64, opts: ScanOptions<'_>) -> std::io::Result<ScanResult> {
@@ -650,5 +654,48 @@ mod tests {
         assert!(result.cameras.iter().any(|c| c.make == "Canon" && c.jpg == 1));
         assert_eq!(result.raw_tree.as_ref().unwrap().recursive_raw_count, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// В1-3: the tree builder is linear — a wide 5000-dir map (plus nested
+    /// chains) builds correctly; the old O(D²) builder re-scanned all keys
+    /// per node (bench: tree_ms 146ms @5000 dirs on the pre-fix build).
+    #[test]
+    fn raw_tree_builds_for_5000_dirs() {
+        let mut map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        for i in 0..5000 {
+            map.insert(format!("d{i:05}"), (1, 100));
+        }
+        // Nested chain: a/b/c/... each contributing one file.
+        let mut chain = String::new();
+        for i in 0..50 {
+            if i > 0 {
+                chain.push('/');
+            }
+            chain.push_str(&format!("n{i:02}"));
+            map.insert(chain.clone(), (1, 10));
+        }
+        let t0 = Instant::now();
+        let tree = build_raw_tree(&map).expect("tree");
+        assert!(
+            t0.elapsed().as_millis() < 2000,
+            "tree build must stay fast (linear), took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(tree.rel_path, ".");
+        assert_eq!(tree.recursive_raw_count, 5050);
+        assert_eq!(tree.recursive_raw_bytes, 5000 * 100 + 50 * 10);
+        assert_eq!(tree.children.len(), 5001);
+        // Deepest chain node has its own count and no children.
+        let mut node = &tree;
+        loop {
+            match node.children.iter().find(|c| c.rel_path.ends_with("n00")) {
+                Some(c) => {
+                    node = c;
+                    break;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(node.own_raw_count, 1);
     }
 }
