@@ -153,22 +153,29 @@ impl AppState {
             let end = job.finished_at.unwrap_or_else(std::time::Instant::now);
             end.duration_since(t).as_secs_f64()
         });
+        let phase = ctrl.as_ref().map(|c| c.phase_value()).unwrap_or_default();
+        // В1-8: Phase-2 (exif) rate is measured from the phase start, not
+        // blended with inventory time. `done` is reset when the exif phase
+        // begins, so activity/total line up with phase_elapsed.
+        let phase_elapsed = if phase == "exif" {
+            ctrl.as_ref()
+                .and_then(|c| c.phase_elapsed_sec())
+                .or(elapsed)
+        } else {
+            elapsed
+        };
         // Activity rate: converted files for Stage 1, items done for other jobs.
-        // NOTE(relay): elapsed runs from job start, so for two-phase scans fps
-        // blends inventory time in — it is a whole-job average, not the
-        // Phase-2-only rate (improvement: stamp phase-2 start separately).
         let activity = if eff_converted > 0 { eff_converted } else { eff_done };
-        let fps = match elapsed {
+        let fps = match phase_elapsed {
             Some(e) if e > 0.0 && activity > 0 => activity as f64 / e,
             _ => 0.0,
         };
-        let eta = match elapsed {
+        let eta = match phase_elapsed {
             Some(e) if e > 0.0 && activity > 0 && eff_total > eff_done => {
                 Some((eff_total - eff_done) as f64 / (activity as f64 / e))
             }
             _ => None,
         };
-        let phase = ctrl.as_ref().map(|c| c.phase_value()).unwrap_or_default();
         let partial_tree = self.partial_tree.lock().map(|g| g.clone()).unwrap_or(None);
         serde_json::json!({
             "job_seq": job.job_seq,
@@ -185,6 +192,7 @@ impl AppState {
             "low_res_previews": eff_low_res,
             "moved": job.moved,
             "elapsed_sec": elapsed,
+            "phase_elapsed_sec": phase_elapsed,
             "fps": fps,
             "eta_sec": eta,
             "result": job.result,
@@ -1215,6 +1223,8 @@ mod tests {
         );
         // The server state stays usable after the panic.
         assert_eq!(state.snapshot().get("status").and_then(|s| s.as_str()), Some("error"));
+        // В1-8: phase timing is always reported (falls back to total elapsed).
+        assert!(state.snapshot().get("phase_elapsed_sec").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
