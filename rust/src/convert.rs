@@ -246,8 +246,11 @@ fn external_tmp_path(prefix: &str, ext: &str) -> PathBuf {
 }
 
 /// Run an external decoder and read its output. The temp file is removed on
-/// every exit path, including a failing decoder.
-fn decode_with_external(src: &Path, exe: &Path) -> Option<DynamicImage> {
+/// every exit path, including a failing decoder. Returns `(image,
+/// apply_auto_levels)`: dcraw/LibRaw output is linear-ish TIFF that wants
+/// the percentile stretch, while darktable-cli already tone-maps to JPEG,
+/// so auto-levels must NOT be applied on top of it.
+fn decode_with_external(src: &Path, exe: &Path) -> Option<(DynamicImage, bool)> {
     let name = exe
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
@@ -271,7 +274,7 @@ fn decode_with_external(src: &Path, exe: &Path) -> Option<DynamicImage> {
             }
         })();
         let _ = std::fs::remove_file(&tmp);
-        return img;
+        return img.map(|i| (i, true));
     }
     if name.contains("darktable") {
         let tmp = external_tmp_path("dt", "jpg");
@@ -286,7 +289,7 @@ fn decode_with_external(src: &Path, exe: &Path) -> Option<DynamicImage> {
             }
         })();
         let _ = std::fs::remove_file(&tmp);
-        return img;
+        return img.map(|i| (i, false));
     }
     None
 }
@@ -440,6 +443,7 @@ fn decode_source(
     meta: &exif::Meta,
     external: Option<&Path>,
     embedded_only: bool,
+    control: Option<&JobControl>,
 ) -> Result<(DynamicImage, bool), String> {
     let ext = src
         .extension()
@@ -449,12 +453,22 @@ fn decode_source(
     if RAW_EXTS.contains(&ext.as_str()) {
         if !embedded_only {
             if let Some(exe) = external {
-                if let Some(img) = decode_with_external(src, exe) {
-                    let mut rgb = img.to_rgb8();
-                    auto_levels(&mut rgb);
-                    return Ok((DynamicImage::ImageRgb8(rgb), true));
+                if let Some((img, apply_levels)) = decode_with_external(src, exe) {
+                    // Auto-levels only for rawler/dcraw output; darktable-cli
+                    // already tone-maps, so stretching it would double-apply.
+                    if apply_levels {
+                        let mut rgb = img.to_rgb8();
+                        auto_levels(&mut rgb);
+                        return Ok((DynamicImage::ImageRgb8(rgb), true));
+                    }
+                    return Ok((img, true));
                 }
                 // fall through to native development on external failure
+            }
+            // Stop must not wait for frames already queued into the
+            // (permit-limited) native developer.
+            if control.map(|c| c.is_stopped()).unwrap_or(false) {
+                return Err("stopped by user".into());
             }
             if let Some(img) = develop_raw_native(src) {
                 return Ok((img, true));
@@ -725,6 +739,7 @@ pub fn convert_files_ctrl(
                         &meta,
                         external.as_deref(),
                         profile.embedded_only,
+                        control.as_ref(),
                     )?;
                     let (dw, dh) = decoded.dimensions();
                     let src_ext = task
