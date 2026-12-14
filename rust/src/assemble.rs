@@ -667,6 +667,7 @@ pub fn assemble(
     gap_minutes: i64,
     mut progress: Option<&mut dyn FnMut(usize, usize)>,
     control: Option<JobControl>,
+    dedup: bool,
 ) -> Result<serde_json::Value, String> {
     let source_root =
         crate::scanner::strip_verbatim(&source_root.canonicalize().map_err(|e| e.to_string())?);
@@ -701,6 +702,8 @@ pub fn assemble(
             timings: None,
             scan_threads: None,
             inventory_threads: None,
+            use_index: true,
+            force_rescan: false,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -759,7 +762,14 @@ pub fn assemble(
             converted,
         });
     }
-    // Identity: fast location lookup only (no content hashing).
+    // Identity: fast location lookup only (no content hashing). With dedup
+    // on, a *different* location whose file has the same size + capture
+    // time + camera model + quick content signature is the same frame
+    // again (e.g. copied from another card): attach the new location to
+    // the existing photo instead of minting a duplicate photo/derivative.
+    let mut duplicates_skipped = 0usize;
+    let mut batch_seen: std::collections::HashMap<(u64, String, String, String), String> =
+        std::collections::HashMap::new();
     for c in &mut cands {
         let fast: Option<String> = conn
             .query_row(
@@ -770,7 +780,65 @@ pub fn assemble(
             .optional()
             .map_err(|e| e.to_string())?;
         // identity_digest was computed from the same (volume_rel, size, mtime).
-        c.photo_id = fast.unwrap_or_else(|| make_photo_id_from_digest(&c.identity_digest));
+        let is_new_location = fast.is_none();
+        let mut photo_id = fast.unwrap_or_else(|| make_photo_id_from_digest(&c.identity_digest));
+        if dedup && is_new_location {
+            let sig = crate::identity::quick_content_sig(&c.file.path, c.file.size);
+            if !sig.is_empty() {
+                let key = (
+                    c.file.size,
+                    c.file.capture_time.clone().unwrap_or_default(),
+                    c.file.camera_model.clone().unwrap_or_default(),
+                    sig.clone(),
+                );
+                if let Some(existing) = batch_seen.get(&key) {
+                    photo_id = existing.clone();
+                    duplicates_skipped += 1;
+                } else {
+                    // Candidates already in the DB with the same size and
+                    // capture identity: compare their content signatures.
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT photo_id FROM photos WHERE file_size=?1 AND capture_time IS ?2 AND camera_model IS ?3",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let existing_ids: Vec<String> = stmt
+                        .query_map(
+                            params![c.file.size as i64, c.file.capture_time, c.file.camera_model],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .map_err(|e| e.to_string())?
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| e.to_string())?;
+                    let mut found: Option<String> = None;
+                    for eid in &existing_ids {
+                        let loc: Option<(String, String)> = conn
+                            .query_row(
+                                "SELECT v.mount_point, ol.relative_path FROM original_locations ol JOIN volumes v ON v.volume_id=ol.volume_id WHERE ol.photo_id=?1 LIMIT 1",
+                                params![eid],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()
+                            .map_err(|e| e.to_string())?;
+                        if let Some((mount, rel)) = loc {
+                            let p = Path::new(&mount).join(&rel);
+                            if p.exists()
+                                && crate::identity::quick_content_sig(&p, c.file.size) == sig
+                            {
+                                found = Some(eid.clone());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(existing) = found {
+                        photo_id = existing;
+                        duplicates_skipped += 1;
+                    }
+                    batch_seen.insert(key, photo_id.clone());
+                }
+            }
+        }
+        c.photo_id = photo_id;
     }
 
     // Associations (frame linking).
@@ -1240,8 +1308,8 @@ pub fn assemble(
 
     let scan_id = format!("SCAN_{}", uuid_hex());
     conn.execute(
-        "INSERT INTO scan_runs (scan_id,volume_id,source_path,started_at,finished_at,files_found,new_photos,duplicates,errors,status) VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8,'COMPLETED')",
-        params![scan_id, volume_id, source_root.to_string_lossy().to_string(), now, now_iso(), cands.len() as i64, photos_new as i64, errors as i64],
+        "INSERT INTO scan_runs (scan_id,volume_id,source_path,started_at,finished_at,files_found,new_photos,duplicates,errors,status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'COMPLETED')",
+        params![scan_id, volume_id, source_root.to_string_lossy().to_string(), now, now_iso(), cands.len() as i64, photos_new as i64, duplicates_skipped as i64, errors as i64],
     )
     .ok();
 
@@ -1279,6 +1347,7 @@ pub fn assemble(
         "derivatives_registered_existing": derivatives_existing,
         "derivatives_total_in_db": derivatives_total,
         "derivatives_skipped": derivatives_skipped,
+        "duplicates_skipped": duplicates_skipped,
         "errors": errors,
         "error_messages": error_messages,
         "target_root": target_root.to_string_lossy(),
@@ -1394,7 +1463,18 @@ mod tests {
         write_jpg_with_exif(&src.join("a").join("DSC0001.jpg"), "2026-01-15 10:00:00");
         write_jpg_with_exif(&src.join("a").join("DSC0002.jpg"), "2026-01-15 10:30:00");
 
-        let stats = assemble(&src, &target, "UNIVERSAL", false, false, 90, None, None).unwrap();
+        let stats = assemble(
+            &src,
+            &target,
+            "UNIVERSAL",
+            false,
+            false,
+            90,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!(stats["errors"], 0, "{stats}");
         assert_eq!(stats["photos_new"], 2, "{stats}");
         assert_eq!(stats["derivatives_copied"], 2, "{stats}");
@@ -1411,11 +1491,74 @@ mod tests {
         drop(conn);
 
         // Second run: nothing copied, both derivatives already registered.
-        let stats2 = assemble(&src, &target, "UNIVERSAL", false, false, 90, None, None).unwrap();
+        let stats2 = assemble(
+            &src,
+            &target,
+            "UNIVERSAL",
+            false,
+            false,
+            90,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!(stats2["photos_new"], 0, "{stats2}");
         assert_eq!(stats2["derivatives_copied"], 0, "{stats2}");
         assert_eq!(stats2["derivatives_registered_existing"], 2, "{stats2}");
         assert_eq!(stats2["derivatives_total_in_db"], 2, "{stats2}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dedup_attaches_second_location_to_existing_photo() {
+        // Identical bytes at two locations (same capture EXIF): with dedup
+        // ON the second location joins the first photo (one derivative,
+        // two original_locations); with dedup OFF each gets its own photo.
+        let base =
+            std::env::temp_dir().join(format!("rawcon-assemble-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        write_jpg_with_exif(&src.join("a").join("DSC0001.jpg"), "2026-01-15 10:00:00");
+        write_jpg_with_exif(&src.join("b").join("DSC0002.jpg"), "2026-01-15 10:00:00");
+        assert_eq!(
+            std::fs::read(src.join("a/DSC0001.jpg")).unwrap(),
+            std::fs::read(src.join("b/DSC0002.jpg")).unwrap(),
+            "test premise: identical bytes"
+        );
+
+        let on = assemble(
+            &src,
+            &base.join("node_on"),
+            "UNIVERSAL",
+            false,
+            false,
+            90,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(on["errors"], 0, "{on}");
+        assert_eq!(on["photos_new"], 1, "{on}");
+        assert_eq!(on["duplicates_skipped"], 1, "{on}");
+        assert_eq!(on["derivatives_copied"], 1, "{on}");
+        assert_eq!(on["locations_added"], 2, "{on}");
+
+        let off = assemble(
+            &src,
+            &base.join("node_off"),
+            "UNIVERSAL",
+            false,
+            false,
+            90,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(off["photos_new"], 2, "{off}");
+        assert_eq!(off["duplicates_skipped"], 0, "{off}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -30,6 +30,7 @@ pub(crate) fn handle_assemble(
         .unwrap_or(false);
     let deploy = v.get("deploy").and_then(|x| x.as_bool()).unwrap_or(true);
     let gap = v.get("gap_minutes").and_then(|x| x.as_i64()).unwrap_or(90);
+    let dedup = v.get("dedup").and_then(|x| x.as_bool()).unwrap_or(true);
     let st = state.clone();
     let target_for_state = target.clone();
     match start_job(st, "assemble", move |st2, control| {
@@ -45,6 +46,7 @@ pub(crate) fn handle_assemble(
             gap,
             Some(&mut prog),
             Some(control),
+            dedup,
         )?;
         *st2.db_root.lock().unwrap() = target_for_state.clone();
         {

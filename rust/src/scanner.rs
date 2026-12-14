@@ -88,6 +88,9 @@ pub struct ScanResult {
     pub access_errors: usize,
     pub cameras: Vec<CameraSummary>,
     pub raw_tree: Option<DirNode>,
+    /// Files served from the on-disk scan index (`scan_cache` in
+    /// `.photon_work.sqlite`) without opening the file in Phase 2.
+    pub cache_hits: usize,
 }
 
 /// Strip the Windows verbatim prefix (`\\?\C:\...`) from canonicalized paths
@@ -212,7 +215,7 @@ pub struct ScanTimings {
     pub exif_threads: std::cell::Cell<usize>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ScanOptions<'a> {
     /// Keep organized `<shoot>/Img` dirs (Stage2/3 collection); Stage-1 light
     /// scan passes false and prunes every `img/` directory.
@@ -228,6 +231,27 @@ pub struct ScanOptions<'a> {
     pub scan_threads: Option<usize>,
     /// Phase-1 inventory parallelism override (В1-4); None = auto by media type.
     pub inventory_threads: Option<usize>,
+    /// Use the on-disk scan index (`.photon_work.sqlite` → `scan_cache`)
+    /// to skip EXIF reads for unchanged files. Default: true.
+    pub use_index: bool,
+    /// Ignore the index for reading (re-read every EXIF head); the index
+    /// is still refreshed with the fresh results when `use_index` is set.
+    pub force_rescan: bool,
+}
+
+impl Default for ScanOptions<'_> {
+    fn default() -> Self {
+        Self {
+            include_organized_img: false,
+            control: None,
+            on_tree_ready: None,
+            timings: None,
+            scan_threads: None,
+            inventory_threads: None,
+            use_index: true,
+            force_rescan: false,
+        }
+    }
 }
 
 /// В1-4 auto budget: removable media (flash/USB sticks) serialises on one
@@ -409,6 +433,8 @@ pub fn scan_light_with(
         timings,
         scan_threads,
         inventory_threads,
+        use_index,
+        force_rescan,
     } = opts;
     let mut result = ScanResult {
         source_root: root.clone(),
@@ -418,6 +444,7 @@ pub fn scan_light_with(
         access_errors: 0,
         cameras: Vec::new(),
         raw_tree: None,
+        cache_hits: 0,
     };
 
     // ---- Phase 1: inventory (no file is opened; stat from DirEntry only) ----
@@ -635,6 +662,25 @@ pub fn scan_light_with(
         t.tree_ms.set(t_tree.elapsed().as_millis());
     }
 
+    // Scan index: load before Phase 2. Never fails the scan — a missing or
+    // locked journal simply means an all-miss pass. The journal handle
+    // stays on this thread; workers only borrow the loaded map.
+    let mut cache_journal: Option<crate::journal::WorkJournal> = None;
+    let mut scan_cache: std::collections::HashMap<String, crate::journal::CachedScanRow> =
+        std::collections::HashMap::new();
+    if use_index {
+        if let Ok(j) = crate::journal::WorkJournal::open(&crate::journal::work_journal_path(&root))
+        {
+            if !force_rescan {
+                scan_cache = j.load_scan_cache().unwrap_or_default();
+            }
+            cache_journal = Some(j);
+        }
+    }
+    let cache_hits = Arc::new(AtomicUsize::new(0));
+    let cache_rows: Arc<Mutex<Vec<crate::journal::CachedScanRow>>> =
+        Arc::new(Mutex::new(Vec::new()));
+
     // ---- Phase 2: parallel EXIF reads (64 KiB heads, adaptive pool В1-5) ----
     let t_exif = Instant::now();
     if let Some(c) = &control {
@@ -659,6 +705,9 @@ pub fn scan_light_with(
             let rejected = rejected.clone();
             let next_idx = next_idx.clone();
             let collected = collected.clone();
+            let cache_hits = cache_hits.clone();
+            let cache_rows = cache_rows.clone();
+            let scan_cache_ref = &scan_cache;
             let candidates_ref = &candidates;
             scope.spawn(move || loop {
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -678,8 +727,59 @@ pub fn scan_light_with(
                 if let Some(c) = &control {
                     c.set_current(&cand.path.to_string_lossy());
                 }
-                let meta = exif::extract_metadata(&cand.path);
-                if !cand.is_raw && meta.make.is_none() && meta.model.is_none() {
+                // Index hit (same rel_path + size + mtime_ns): reuse the
+                // cached metadata/rejected flag without opening the file.
+                let cached = scan_cache_ref
+                    .get(&cand.rel_path)
+                    .filter(|r| r.size == cand.size && r.mtime_ns == cand.mtime_ns);
+                let (meta, was_rejected) = if let Some(row) = cached {
+                    cache_hits.fetch_add(1, Ordering::Relaxed);
+                    (
+                        exif::Meta {
+                            make: row.make.clone(),
+                            model: row.model.clone(),
+                            serial: row.serial.clone(),
+                            lens: row.lens.clone(),
+                            capture_time: row.capture_time.clone(),
+                            capture_source: row.capture_source.clone().unwrap_or_default(),
+                            capture_confidence: row.capture_confidence.clone().unwrap_or_default(),
+                            iso: row.iso,
+                            exposure_time: row.exposure_time.clone(),
+                            f_number: row.f_number,
+                            orientation: row.orientation,
+                            ..Default::default()
+                        },
+                        row.rejected,
+                    )
+                } else {
+                    let meta = exif::extract_metadata(&cand.path);
+                    let rej = !cand.is_raw && meta.make.is_none() && meta.model.is_none();
+                    cache_rows
+                        .lock()
+                        .unwrap()
+                        .push(crate::journal::CachedScanRow {
+                            rel_path: cand.rel_path.clone(),
+                            size: cand.size,
+                            mtime_ns: cand.mtime_ns,
+                            is_raw: cand.is_raw,
+                            rejected: rej,
+                            make: meta.make.clone(),
+                            model: meta.model.clone(),
+                            serial: meta.serial.clone(),
+                            lens: meta.lens.clone(),
+                            capture_time: meta.capture_time.clone(),
+                            capture_source: (!meta.capture_source.is_empty())
+                                .then(|| meta.capture_source.clone()),
+                            capture_confidence: (!meta.capture_confidence.is_empty())
+                                .then(|| meta.capture_confidence.clone()),
+                            iso: meta.iso,
+                            exposure_time: meta.exposure_time.clone(),
+                            f_number: meta.f_number,
+                            orientation: meta.orientation,
+                        });
+                    (meta, rej)
+                };
+                if was_rejected {
                     rejected.fetch_add(1, Ordering::Relaxed);
                 } else {
                     // В1-7: one digest per file (photo_id derives from it).
@@ -714,6 +814,16 @@ pub fn scan_light_with(
         t.exif_ms.set(t_exif.elapsed().as_millis());
     }
     result.rejected_jpgs = rejected.load(Ordering::Relaxed);
+    result.cache_hits = cache_hits.load(Ordering::Relaxed);
+    // Refresh the on-disk index: upsert everything Phase 2 actually read
+    // (all of it on a force rescan), prune files gone from the tree.
+    // Best-effort — a locked journal must not fail a completed scan.
+    if let Some(j) = &cache_journal {
+        let rows = std::mem::take(&mut *cache_rows.lock().unwrap());
+        let _ = j.upsert_scan_cache(&rows);
+        let keep: HashSet<String> = candidates.iter().map(|c| c.rel_path.clone()).collect();
+        let _ = j.delete_scan_cache_missing(&keep);
+    }
     let mut files = collected.lock().unwrap().clone();
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     result.files = files;
@@ -882,6 +992,8 @@ mod tests {
                 timings: None,
                 scan_threads: None,
                 inventory_threads: None,
+                use_index: true,
+                force_rescan: false,
             },
         )
         .expect("two-phase scan");
@@ -909,6 +1021,56 @@ mod tests {
             .iter()
             .any(|c| c.make == "Canon" && c.jpg == 1));
         assert_eq!(result.raw_tree.as_ref().unwrap().recursive_raw_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_index_cache_hits_on_rescan_and_force_bypasses() {
+        let dir = std::env::temp_dir().join(format!("rawcon-scanidx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("a");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("DSC0001.ARW"), b"II*\x00\x08\x00\x00\x00").unwrap();
+
+        let opts = |force: bool| ScanOptions {
+            force_rescan: force,
+            ..Default::default()
+        };
+        let first = scan_light_with(&dir, 90, opts(false)).expect("first scan");
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.cache_hits, 0, "cold index: no hits on first scan");
+
+        // Index persisted next to the tree under scan.
+        assert!(crate::journal::work_journal_path(&dir).exists());
+
+        let second = scan_light_with(&dir, 90, opts(false)).expect("second scan");
+        assert_eq!(second.files.len(), 1);
+        assert_eq!(
+            second.cache_hits, 1,
+            "unchanged file must come from the index"
+        );
+        assert_eq!(
+            second.files[0].rel_path, first.files[0].rel_path,
+            "cached scan yields the same file list"
+        );
+
+        let forced = scan_light_with(&dir, 90, opts(true)).expect("forced scan");
+        assert_eq!(forced.files.len(), 1);
+        assert_eq!(
+            forced.cache_hits, 0,
+            "force_rescan ignores the index for reading"
+        );
+
+        let no_index = scan_light_with(
+            &dir,
+            90,
+            ScanOptions {
+                use_index: false,
+                ..Default::default()
+            },
+        )
+        .expect("no-index scan");
+        assert_eq!(no_index.cache_hits, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -992,6 +1154,8 @@ mod tests {
                     timings: None,
                     scan_threads: None,
                     inventory_threads: Some(inv),
+                    use_index: true,
+                    force_rescan: false,
                 },
             )
             .expect("scan");

@@ -35,6 +35,30 @@ pub struct ConversionMark {
     pub output_rel_path: String,
 }
 
+/// One scan-index row: EXIF metadata cached by `(rel_path, size, mtime_ns)`
+/// so a repeat scan of an unchanged tree does not re-read file heads.
+/// Keyed by rel_path alone (like the scan identity); a size/mtime change
+/// makes the row stale and forces a fresh EXIF read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedScanRow {
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub is_raw: bool,
+    pub rejected: bool,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub lens: Option<String>,
+    pub capture_time: Option<String>,
+    pub capture_source: Option<String>,
+    pub capture_confidence: Option<String>,
+    pub iso: Option<i64>,
+    pub exposure_time: Option<String>,
+    pub f_number: Option<f64>,
+    pub orientation: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct MoveRow {
     pub seq: i64,
@@ -77,7 +101,25 @@ impl WorkJournal {
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (plan_id, seq)
             );
-            CREATE INDEX IF NOT EXISTS idx_move_status ON move_plan(status);",
+            CREATE INDEX IF NOT EXISTS idx_move_status ON move_plan(status);
+            CREATE TABLE IF NOT EXISTS scan_cache (
+                rel_path TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                is_raw INTEGER NOT NULL,
+                rejected INTEGER NOT NULL DEFAULT 0,
+                make TEXT,
+                model TEXT,
+                serial TEXT,
+                lens TEXT,
+                capture_time TEXT,
+                capture_source TEXT,
+                capture_confidence TEXT,
+                iso INTEGER,
+                exposure_time TEXT,
+                f_number REAL,
+                orientation INTEGER NOT NULL DEFAULT 1
+            );",
         )?;
         Ok(Self {
             conn,
@@ -88,6 +130,98 @@ impl WorkJournal {
     /// Open a second connection to the same journal file (worker threads).
     pub fn reopen(&self) -> rusqlite::Result<WorkJournal> {
         Self::open(&self.path)
+    }
+
+    /// Load the whole scan index keyed by rel_path.
+    pub fn load_scan_cache(
+        &self,
+    ) -> rusqlite::Result<std::collections::HashMap<String, CachedScanRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT rel_path,size,mtime_ns,is_raw,rejected,make,model,serial,lens,capture_time,capture_source,capture_confidence,iso,exposure_time,f_number,orientation FROM scan_cache",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(CachedScanRow {
+                rel_path: r.get(0)?,
+                size: r.get::<_, i64>(1)? as u64,
+                mtime_ns: r.get::<_, i64>(2)? as i128,
+                is_raw: r.get::<_, i64>(3)? != 0,
+                rejected: r.get::<_, i64>(4)? != 0,
+                make: r.get(5)?,
+                model: r.get(6)?,
+                serial: r.get(7)?,
+                lens: r.get(8)?,
+                capture_time: r.get(9)?,
+                capture_source: r.get(10)?,
+                capture_confidence: r.get(11)?,
+                iso: r.get(12)?,
+                exposure_time: r.get(13)?,
+                f_number: r.get(14)?,
+                orientation: r.get::<_, i64>(15)? as u32,
+            })
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let row = row?;
+            map.insert(row.rel_path.clone(), row);
+        }
+        Ok(map)
+    }
+
+    /// Batch-upsert changed/new index rows in one transaction.
+    pub fn upsert_scan_cache(&self, rows: &[CachedScanRow]) -> rusqlite::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO scan_cache (rel_path,size,mtime_ns,is_raw,rejected,make,model,serial,lens,capture_time,capture_source,capture_confidence,iso,exposure_time,f_number,orientation)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                 ON CONFLICT(rel_path) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,is_raw=excluded.is_raw,rejected=excluded.rejected,make=excluded.make,model=excluded.model,serial=excluded.serial,lens=excluded.lens,capture_time=excluded.capture_time,capture_source=excluded.capture_source,capture_confidence=excluded.capture_confidence,iso=excluded.iso,exposure_time=excluded.exposure_time,f_number=excluded.f_number,orientation=excluded.orientation",
+            )?;
+            for r in rows {
+                st.execute(params![
+                    r.rel_path,
+                    r.size as i64,
+                    r.mtime_ns as i64,
+                    r.is_raw as i64,
+                    r.rejected as i64,
+                    r.make,
+                    r.model,
+                    r.serial,
+                    r.lens,
+                    r.capture_time,
+                    r.capture_source,
+                    r.capture_confidence,
+                    r.iso,
+                    r.exposure_time,
+                    r.f_number,
+                    r.orientation as i64,
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Delete index rows whose rel_path is absent from the current scan.
+    pub fn delete_scan_cache_missing(
+        &self,
+        keep: &std::collections::HashSet<String>,
+    ) -> rusqlite::Result<()> {
+        let existing: Vec<String> = {
+            let mut st = self.conn.prepare("SELECT rel_path FROM scan_cache")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let stale: Vec<String> = existing.into_iter().filter(|k| !keep.contains(k)).collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for k in &stale {
+            tx.execute("DELETE FROM scan_cache WHERE rel_path=?1", params![k])?;
+        }
+        tx.commit()
     }
 
     pub fn is_conversion_done(
@@ -305,6 +439,54 @@ mod tests {
                 .is_some());
         }
         j.mark_conversions_done(&[]).unwrap(); // empty batch is a no-op
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_cache_roundtrip_upsert_and_prune() {
+        let dir = std::env::temp_dir().join(format!("rawcon-journal-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let j = WorkJournal::open(&dir.join(WORK_DB_FILENAME)).unwrap();
+        let row = |rel: &str, rejected: bool| CachedScanRow {
+            rel_path: rel.into(),
+            size: 100,
+            mtime_ns: 42,
+            is_raw: true,
+            rejected,
+            make: Some("SONY".into()),
+            model: Some("ILCE-7M2".into()),
+            serial: None,
+            lens: None,
+            capture_time: Some("2017-08-26 19:28:28".into()),
+            capture_source: Some("EXIF_DATETIME_ORIGINAL".into()),
+            capture_confidence: Some("HIGH".into()),
+            iso: Some(125),
+            exposure_time: Some("1/100".into()),
+            f_number: Some(4.0),
+            orientation: 1,
+        };
+        j.upsert_scan_cache(&[row("a/DSC1.ARW", false), row("a/bad.jpg", true)])
+            .unwrap();
+        let loaded = j.load_scan_cache().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded["a/DSC1.ARW"].iso, Some(125));
+        assert!(loaded["a/bad.jpg"].rejected);
+        // Upsert updates an existing rel_path in place.
+        let mut upd = row("a/DSC1.ARW", false);
+        upd.iso = Some(800);
+        upd.mtime_ns = 43;
+        j.upsert_scan_cache(&[upd]).unwrap();
+        let loaded = j.load_scan_cache().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded["a/DSC1.ARW"].iso, Some(800));
+        // Prune everything not in the keep set.
+        let keep: std::collections::HashSet<String> =
+            ["a/DSC1.ARW".to_string()].into_iter().collect();
+        j.delete_scan_cache_missing(&keep).unwrap();
+        let loaded = j.load_scan_cache().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.contains_key("a/DSC1.ARW"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

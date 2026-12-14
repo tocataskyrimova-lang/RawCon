@@ -24,17 +24,33 @@ pub(crate) fn handle_organize(
     let target = json_str(&v, "target").map(PathBuf::from);
     let gap = v.get("gap_minutes").and_then(|x| x.as_i64()).unwrap_or(90);
     let mode = json_str(&v, "mode").unwrap_or("leave").to_string();
+    let dedup = v.get("dedup").and_then(|x| x.as_bool()).unwrap_or(true);
+    let move_cross_volume = v
+        .get("move_cross_volume")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     let st = state.clone();
     match start_job(st, "organize", move |st2, control| {
         if mode == "leave" {
-            return Ok(serde_json::json!({"mode": "leave", "moved": 0}));
+            return Ok(serde_json::json!({"mode": "leave", "moved": 0, "duplicates_skipped": 0}));
         }
         let org = crate::organize::Organizer::new(&source, target.as_deref(), gap)?;
         let result = if mode == "resume" {
-            org.execute_plan_ctrl(None, None, Some(control))
+            org.execute_plan_ctrl(None, None, Some(control), move_cross_volume)
         } else {
-            let plan = org.build_plan(None)?;
-            org.execute_plan_ctrl(Some(&plan.plan_id), None, Some(control))
+            let plan = org.build_plan(None, dedup)?;
+            let r =
+                org.execute_plan_ctrl(Some(&plan.plan_id), None, Some(control), move_cross_volume);
+            // Duplicates were filtered at plan-build time; surface the count
+            // in the execution result for the UI summary card.
+            let mut r = r;
+            if let Some(obj) = r.as_object_mut() {
+                obj.insert(
+                    "duplicates_skipped".into(),
+                    serde_json::json!(plan.duplicates_skipped),
+                );
+            }
+            r
         };
         {
             let mut job = st2.job.lock().unwrap();
@@ -94,11 +110,12 @@ pub(crate) fn handle_organize_preview(
     }
     let target = json_str(&v, "target").map(PathBuf::from);
     let gap = v.get("gap_minutes").and_then(|x| x.as_i64()).unwrap_or(90);
+    let dedup = v.get("dedup").and_then(|x| x.as_bool()).unwrap_or(true);
     let org = match crate::organize::Organizer::new(&source, target.as_deref(), gap) {
         Ok(o) => o,
         Err(e) => return respond_json(stream, 500, &err_json(&e)),
     };
-    let plan = match org.build_plan_persist(None, false) {
+    let plan = match org.build_plan_persist(None, false, dedup) {
         Ok(p) => p,
         Err(e) => return respond_json(stream, 500, &err_json(&e)),
     };
@@ -107,6 +124,7 @@ pub(crate) fn handle_organize_preview(
         200,
         &serde_json::json!({
             "plan_id": plan.plan_id,
+            "duplicates_skipped": plan.duplicates_skipped,
             "shoots": plan.shoots.iter().map(|s| serde_json::json!({
                 "session_id": s.session_id, "rel_dir": s.rel_dir,
                 "started_at": s.started_at, "ended_at": s.ended_at,

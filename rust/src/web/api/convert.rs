@@ -54,6 +54,8 @@ pub(crate) fn handle_convert(
                 timings: None,
                 scan_threads: None,
                 inventory_threads: None,
+                use_index: true,
+                force_rescan: false,
             },
         )
         .map_err(|e| e.to_string())?;

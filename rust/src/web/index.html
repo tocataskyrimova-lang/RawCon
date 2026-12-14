@@ -100,6 +100,8 @@
   .drivecard .fill { height: 100%; background: var(--accent); }
   /* Stage 2 mode cards (В3-B) */
   .modecard { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--panel2); margin-bottom: 8px; }
+  .archive-panel { border: 1px solid transparent; border-radius: 8px; padding: 8px 10px; opacity: .5; transition: opacity .15s, border-color .15s; }
+  .archive-panel.active { border-color: var(--accent); opacity: 1; background: var(--panel2); }
   .modecard:has(input:checked) { border-color: var(--accent); }
   .modecard .desc { color: var(--muted); font-size: 12px; margin-top: 4px; margin-left: 24px; }
   /* Stage 3 node scheme (В3-B) */
@@ -143,6 +145,7 @@
         <label>Или путь:</label><input id="sourceInput" size="42" placeholder="D:\2026">
         <button class="browse" id="btnBrowseSource">Выбрать…</button>
         <button id="btnScan">Сканировать</button>
+        <label style="margin-left:10px"><input type="checkbox" id="chkForceRescan"> Пересканировать заново (игнорировать индекс)</label>
       </div>
       <div id="camStats" style="margin-top:10px"></div>
       <table id="treeTable">
@@ -178,9 +181,10 @@
   <section id="page-stage2" class="hidden">
     <div class="card">
       <div class="modecard"><label><input type="radio" name="orgMode" value="leave" checked> Оставить как есть</label><div class="desc">Съёмки не трогаем: RAW и Img остаются на своих местах.</div></div>
-      <div class="modecard"><label><input type="radio" name="orgMode" value="organize"> Навести порядок</label><div class="desc">Год/Месяц/Съёмка: строго RAW → Оригиналы/, конвертированные и камерные JPG → Img/ (перенос только внутри одного тома, по сохранённому плану).</div></div>
+      <div class="modecard"><label><input type="radio" name="orgMode" value="organize"> Навести порядок</label><div class="desc">Год/Месяц/Съёмка: строго RAW → Оригиналы/, конвертированные и камерные JPG → Img/ (перенос по сохранённому плану; на другой диск — копированием с проверкой).</div></div>
       <div style="margin-top:10px"><label>Порог съёмки (мин):</label><input id="gapInput" type="number" value="90" min="5" max="720"></div>
-      <div style="margin-top:6px"><label>Целевая папка (по умолчанию — корень источника):</label><input id="orgTargetInput" size="40" placeholder=""><button class="browse" id="btnBrowseOrgTarget">Выбрать…</button></div>
+      <div id="orgTargetPanel" class="archive-panel" style="margin-top:6px"><label>Место хранения Архива (куда складывать Год/Месяц/Съёмка):</label><input id="orgTargetInput" size="40" placeholder=""><button class="browse" id="btnBrowseOrgTarget">Выбрать…</button></div>
+      <div style="margin-top:6px"><label><input type="checkbox" id="chkDedup2" checked> Защита от дубликатов (одинаковые кадры с разных носителей не попадут в Архив дважды)</label></div>
       <div class="banner" id="pendingBanner"></div>
       <div style="margin-top:10px"><button id="btnPreview" class="secondary">Показать план (предпросмотр)</button></div>
       <div class="plan-summary" id="planSummary"></div>
@@ -205,6 +209,7 @@
         <label>Целевая папка:</label><input id="targetInput" size="46" placeholder="E:\RawCon">
         <button class="browse" id="btnBrowseTarget">Выбрать…</button>
       </div>
+      <div style="margin-top:8px"><label><input type="checkbox" id="chkDedup3" checked> Защита от дубликатов (одинаковые кадры с разных носителей не попадут в базу дважды)</label></div>
       <div style="margin-top:8px"><label><input type="checkbox" id="chkDeploy" checked> Скопировать rawcon.exe рядом с базой</label></div>
       <div style="margin-top:6px"><label><input type="checkbox" id="chkConvertMissing"> Доконвертировать неконвертированные RAW перед сборкой</label></div>
       <div style="margin-top:10px"><button id="btnAssemble">Собрать / обновить базу</button></div>
@@ -314,9 +319,11 @@ async function browseInto(inputId, title) {
   if (r.path) {
     $(inputId).value = r.path;
     $(inputId).dispatchEvent(new Event("change", { bubbles: true }));
+    return r.path;
   } else if (r.error) {
     alert(r.error);
   }
+  return null;
 }
 $("btnBrowseSource").addEventListener("click", () => browseInto("sourceInput", "Выберите папку с фотографиями"));
 $("btnBrowseOrgTarget").addEventListener("click", () => browseInto("orgTargetInput", "Выберите целевую папку для Стадии 2"));
@@ -503,6 +510,7 @@ function renderOrganizeResult(r) {
     ["Удалено пустых папок", r.removed_empty_dirs ?? 0],
     ["Ошибок", r.errors ?? 0],
   ];
+  if (r.duplicates_skipped !== undefined) rows.push(["Пропущено дубликатов", r.duplicates_skipped ?? 0]);
   if (r.stopped) rows.push(["Остановлено", "да"]);
   if (r.error) rows.push(["Ошибка", r.error]);
   const box = $("orgResult");
@@ -519,6 +527,7 @@ function renderAssembleResult(r) {
     ["Уже в базе", r.derivatives_registered_existing ?? 0],
     ["RawCon.exe скопирован", r.deployed_portable ? "Да" : "Нет"],
   ];
+  if (r.duplicates_skipped !== undefined) rows.push(["Пропущено дубликатов", r.duplicates_skipped ?? 0]);
   if (r.stopped) rows.push(["Остановлено", "да"]);
   const box = $("asmResult");
   box.innerHTML = statCard("Сборка базы завершена", rows, r.error_messages);
@@ -535,7 +544,7 @@ $("btnScan").addEventListener("click", async () => {
   if (!source) return;
   state.source = source;
   state.partialTreeRendered = false;
-  await postJson("/api/scan", { source });
+  await postJson("/api/scan", { source, force_rescan: $("chkForceRescan").checked });
 });
 function relIsUnder(rel, ancestor) {
   if (ancestor === ".") return true;
@@ -578,7 +587,7 @@ function renderScan(r) {
   const rows = (r.cameras || []).map(c =>
     `<tr><td>${esc(c.make || "?")} ${esc(c.model || "")}</td><td>${esc(c.shoots_estimate)}</td><td>${esc(c.counts.ARW)}</td><td>${esc(c.counts.CR2)}</td><td>${esc(c.counts.OTHER_RAW)}</td><td>${esc(c.counts.JPG)}</td></tr>`).join("");
   $("camStats").innerHTML = `<table><thead><tr><th>Камера</th><th>Съёмок (оценка)</th><th>ARW</th><th>CR2</th><th>Другие RAW</th><th>JPG (EXIF)</th></tr></thead><tbody>${rows}</tbody></table>
-    <div class="muted">Файлов: ${esc(r.files)} · отклонено JPG без EXIF: ${esc(r.rejected_jpgs)} · ошибок доступа: ${esc(r.access_errors)}</div>`;
+    <div class="muted">Файлов: ${esc(r.files)} · отклонено JPG без EXIF: ${esc(r.rejected_jpgs)} · ошибок доступа: ${esc(r.access_errors)} · из индекса: ${esc(r.cache_hits ?? 0)}</div>`;
   $("convertResult").innerHTML = "";
   renderRawTree(r.raw_tree);
 }
@@ -687,13 +696,39 @@ async function refreshPending() {
   }
 }
 function orgTarget() { const v = $("orgTargetInput").value.trim(); return v || undefined; }
+// Archive location panel lights up only for the "organize" mode.
+function syncOrgTargetPanel() {
+  const organize = document.querySelector('input[name="orgMode"]:checked')?.value === "organize";
+  $("orgTargetPanel").classList.toggle("active", organize);
+}
+document.querySelectorAll('input[name="orgMode"]').forEach(r => r.addEventListener("change", syncOrgTargetPanel));
+syncOrgTargetPanel();
+// Chosen archive location is mirrored into the Stage-3 target (if still empty).
+$("orgTargetInput").addEventListener("change", (e) => {
+  const v = e.target.value.trim();
+  if (v && !$("targetInput").value.trim()) $("targetInput").value = v;
+});
+// Synchronized duplicate-protection toggles (Stage 2 <-> Stage 3).
+function syncDedup(chk) {
+  $("chkDedup2").checked = chk.checked;
+  $("chkDedup3").checked = chk.checked;
+}
+$("chkDedup2").addEventListener("change", (e) => syncDedup(e.target));
+$("chkDedup3").addEventListener("change", (e) => syncDedup(e.target));
 $("btnOrganize").addEventListener("click", async () => {
   const mode = document.querySelector('input[name="orgMode"]:checked').value;
+  if (mode === "organize" && !orgTarget()) {
+    // No archive location chosen yet: ask in the native folder dialog,
+    // then proceed with execution in the same click.
+    const picked = await browseInto("orgTargetInput", "Выберите место хранения Архива");
+    if (!picked) return;
+  }
   await postJson("/api/organize", {
     source: state.source || $("sourceInput").value.trim(),
     target: orgTarget(),
     gap_minutes: parseInt($("gapInput").value || "90", 10),
     mode: mode,
+    dedup: $("chkDedup2").checked,
   });
 });
 $("btnResumeOrganize").addEventListener("click", async () => {
@@ -710,6 +745,7 @@ $("btnPreview").addEventListener("click", async () => {
   const r = await postJson("/api/organize/preview", {
     source: src, target: orgTarget(),
     gap_minutes: parseInt($("gapInput").value || "90", 10),
+    dedup: $("chkDedup2").checked,
   });
   if (r.error) { alert(r.error); return; }
   const items = r.items || [];
@@ -718,6 +754,7 @@ $("btnPreview").addEventListener("click", async () => {
   const summary = $("planSummary");
   summary.style.display = "block";
   summary.textContent = `Будет создано ${(r.shoots || []).length} съёмок · ${rawTotal} RAW и ${imgTotal} Img`;
+  if (r.duplicates_skipped) summary.textContent += ` · дубликатов пропущено: ${r.duplicates_skipped}`;
   const tb = $("planBody");
   tb.innerHTML = "";
   (r.shoots || []).forEach(s => {
@@ -745,6 +782,7 @@ $("btnAssemble").addEventListener("click", async () => {
     target: $("targetInput").value.trim(),
     profile: $("profileSelect").value,
     deploy: $("chkDeploy").checked,
+    dedup: $("chkDedup3").checked,
     convert_missing: $("chkConvertMissing").checked,
     gap_minutes: parseInt($("gapInput").value || "90", 10),
   });

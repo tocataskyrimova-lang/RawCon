@@ -22,6 +22,7 @@ pub(crate) fn scan_json(result: &crate::scanner::ScanResult) -> serde_json::Valu
             "counts": {"ARW": c.arw, "CR2": c.cr2, "OTHER_RAW": c.other_raw, "JPG": c.jpg},
             "shoots_estimate": c.shoots_estimate,
         })).collect::<Vec<_>>(),
+        "cache_hits": result.cache_hits,
         "raw_tree": result.raw_tree.as_ref().map(crate::scanner::tree_to_json),
         "raw_files": result.files.iter().filter(|f| f.kind == Kind::Raw)
             .map(|f| serde_json::json!({"path": f.path.to_string_lossy(), "rel_path": f.rel_path, "size": f.size}))
@@ -41,6 +42,10 @@ pub(crate) fn handle_scan(
     if !source.exists() {
         return respond_json(stream, 400, &err_json("source not found"));
     }
+    let force_rescan = v
+        .get("force_rescan")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     let st = state.clone();
     match start_job(st, "scan", move |st2, control| {
         // Publish the RAW tree as soon as inventory (Phase 1) completes.
@@ -60,6 +65,8 @@ pub(crate) fn handle_scan(
                 timings: None,
                 scan_threads: None,
                 inventory_threads: None,
+                use_index: true,
+                force_rescan,
             },
         )
         .map_err(|e| e.to_string())?;

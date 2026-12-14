@@ -89,6 +89,13 @@ enum Cmd {
         gap_minutes: i64,
         #[arg(long)]
         plan_only: bool,
+        /// Disable duplicate protection (quick content fingerprint match)
+        #[arg(long, default_value_t = false)]
+        no_dedup: bool,
+        /// After a verified cross-volume copy, also delete the source file
+        /// (default: copies keep the source in place)
+        #[arg(long, default_value_t = false)]
+        move_cross_volume: bool,
     },
     /// Stage-2: replay pending rows of the unfinished plan
     OrganizeResume {
@@ -98,6 +105,9 @@ enum Cmd {
         target: Option<PathBuf>,
         #[arg(long, default_value_t = 90)]
         gap_minutes: i64,
+        /// After a verified cross-volume copy, also delete the source file
+        #[arg(long, default_value_t = false)]
+        move_cross_volume: bool,
     },
     /// Benchmark harness: per-phase timings and a synthetic library generator
     Bench {
@@ -119,6 +129,10 @@ enum Cmd {
         /// Also copy rawcon.exe next to the assembled node
         #[arg(long, default_value_t = false)]
         deploy: bool,
+        /// Disable duplicate protection (same frame at a second location
+        /// gets its own photo instead of sharing the existing one)
+        #[arg(long, default_value_t = false)]
+        no_dedup: bool,
     },
 }
 
@@ -354,6 +368,7 @@ fn run(cmd: Cmd) -> i32 {
                         "source": r.source_root.to_string_lossy(),
                         "files": r.files.len(),
                         "rejected_jpgs": r.rejected_jpgs,
+                        "cache_hits": r.cache_hits,
                         "excluded": r.excluded,
                         "access_errors": r.access_errors,
                         "cameras": r.cameras.iter().map(|c| serde_json::json!({
@@ -456,6 +471,8 @@ fn run(cmd: Cmd) -> i32 {
             target,
             gap_minutes,
             plan_only,
+            no_dedup,
+            move_cross_volume,
         } => {
             let org = match organize::Organizer::new(&source, target.as_deref(), gap_minutes) {
                 Ok(o) => o,
@@ -464,7 +481,7 @@ fn run(cmd: Cmd) -> i32 {
                     return 1;
                 }
             };
-            let plan = match org.build_plan(None) {
+            let plan = match org.build_plan(None, !no_dedup) {
                 Ok(p) => p,
                 Err(e) => {
                     print_json(&serde_json::json!({"error": e}));
@@ -473,6 +490,7 @@ fn run(cmd: Cmd) -> i32 {
             };
             let plan_json = serde_json::json!({
                 "plan_id": plan.plan_id,
+                "duplicates_skipped": plan.duplicates_skipped,
                 "items": plan.items.iter().map(|i| serde_json::json!({
                     "src": i.src.to_string_lossy(), "dst": i.dst.to_string_lossy(), "kind": i.kind,
                 })).collect::<Vec<_>>(),
@@ -486,7 +504,7 @@ fn run(cmd: Cmd) -> i32 {
             if plan_only {
                 return 0;
             }
-            let res = org.execute_plan(Some(&plan.plan_id), None);
+            let res = org.execute_plan_ctrl(Some(&plan.plan_id), None, None, move_cross_volume);
             print_json(&serde_json::json!({"result": res}));
             0
         }
@@ -494,6 +512,7 @@ fn run(cmd: Cmd) -> i32 {
             source,
             target,
             gap_minutes,
+            move_cross_volume,
         } => {
             let org = match organize::Organizer::new(&source, target.as_deref(), gap_minutes) {
                 Ok(o) => o,
@@ -502,7 +521,7 @@ fn run(cmd: Cmd) -> i32 {
                     return 1;
                 }
             };
-            let res = org.execute_plan(None, None);
+            let res = org.execute_plan_ctrl(None, None, None, move_cross_volume);
             print_json(&serde_json::json!({"result": res}));
             0
         }
@@ -538,6 +557,7 @@ fn run(cmd: Cmd) -> i32 {
             gap_minutes,
             convert_missing,
             deploy,
+            no_dedup,
         } => {
             let mut prog = |done: usize, total: usize| {
                 eprintln!("[assemble] {done}/{total}");
@@ -551,6 +571,7 @@ fn run(cmd: Cmd) -> i32 {
                 gap_minutes,
                 Some(&mut prog),
                 None,
+                !no_dedup,
             ) {
                 Ok(v) => {
                     print_json(&v);

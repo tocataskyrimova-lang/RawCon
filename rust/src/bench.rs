@@ -46,6 +46,8 @@ pub fn bench_scan(
             timings: Some(&timings),
             scan_threads,
             inventory_threads: None,
+            use_index: true,
+            force_rescan: false,
         },
     );
     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
