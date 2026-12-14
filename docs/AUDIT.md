@@ -78,7 +78,7 @@ RawCon — трёхстадийный конвейер разбора фотоа
 | `organize.rs` | Стадия 2: построение и персистентное выполнение плана переноса, same-volume проверка, чистка пустых папок, resume | `Organizer::build_plan_persist`, `execute_plan_ctrl` |
 | `assemble.rs` | Стадия 3: схема БД, регистрация фото по stat-идентичности, сессии (кластеризация по gap), копирование Img в `PHOTO/` с быстрой verify (маркеры + длина копии, размеры из SOF), `session.json`, деплой exe с обновлением устаревшей копии (`deploy_action`) | `assemble`, `deploy_from` |
 | `bench.rs` | Измерительный инструмент (В0-3): `bench scan/convert/gen` — тайминги по фазам/стадиям в JSON, детерминированный генератор библиотеки | `bench_scan`, `bench_convert`, `bench_gen` |
-| `journal.rs` | Рабочий журнал `.photon_work.sqlite` (WAL + `synchronous=NORMAL`): конверсии (батч-запись `mark_conversions_done`) и move-plan | `WorkJournal`, `ConversionMark` |
+| `journal.rs` | Рабочий журнал `.photon_work.sqlite` (WAL + `synchronous=NORMAL`): конверсии (батч-запись `mark_conversions_done`), move-plan, индекс-кэш скана `scan_cache` (load/upsert/prune) | `WorkJournal`, `ConversionMark`, `CachedScanRow` |
 | `sessions.rs` | Ассоциации RAW+JPEG в кадры и кластеризация съёмок | `associate`, `cluster_sorted` |
 | `identity.rs` | Stat-идентичность и генераторы ID (`PHO_…`, `FRM_…`, `AST_…`) | `stat_digest` |
 | `datetime.rs` | Парсинг/форматирование дат EXIF, epoch-конверсии | `parse_dt`, `normalize_exif_dt` |
@@ -113,6 +113,16 @@ RawCon — трёхстадийный конвейер разбора фотоа
 - **Фаза 2 (exif):** параллельное чтение заголовков: сначала 64 КБ,
   при `truncated` — повтор на 1 МБ (редкие файлы со смещённым EXIF).
   Растры без make/model отбрасываются (`rejected_jpgs`).
+- **Индекс-кэш (`scan_cache`):** таблица в `.photon_work.sqlite` в корне
+  сканируемого дерева хранит EXIF-метаданные по `(rel_path, size, mtime_ns)`.
+  Неизменённые файлы берутся из индекса без открытия (`cache_hits` в
+  `ScanResult` и JSON-ответах скана; UI — «из индекса: N»), изменённые и
+  новые перечитываются, исчезнувшие удаляются из индекса. Опции:
+  `use_index` (по умолчанию `true`) и `force_rescan` (чекбокс
+  «Пересканировать заново», API-поле `force_rescan`; индекс при этом всё
+  равно обновляется). Прерванный (стопом) скан индекс **не прореживает**:
+  `delete_scan_cache_missing` выполняется только при `!stopped`, иначе
+  недосканированная часть диска потеряла бы свои строки.
 - **Конверсия:** выбранные по дереву папки → `<dir>/Img/<stem>.jpg`,
   resumable по журналу (пропуск уже конвертированного), параллельные
   воркеры, прогресс/счётчики живые с учётом пропущенных при Resume,
@@ -124,10 +134,20 @@ RawCon — трёхстадийный конвейер разбора фотоа
 
 ### Стадия 2 — наведение порядка
 План строится по съёмкам (gap, по умолчанию 90 мин), **сохраняется в журнал
-до первого переноса** и выполняется `os.replace` только внутри одного тома.
+до первого переноса** и выполняется атомарным `rename` внутри тома либо
+проверенным копированием (tmp в целевой папке → сверка длины → rename)
+между томами; источник при кросс-томном копировании остаётся на месте,
+если не задан `--move-cross-volume` / `move_cross_volume=true`.
 RAW — в `<Год>/<Месяц>/<Дата_съёмки>/Оригиналы/`, JPG и Img — туда же в
 `Img/`. Resume доигрывает `PENDING`-строки исходного плана (ID съёмок не
 пересобираются). После полного успеха пустые исходные папки удаляются.
+Журнал работ живёт в корне источника; если источник read-only (SD-карта),
+`Organizer::new` автоматически пробует журнал в `target_root`.
+**Защита от дубликатов** (`dedup`, по умолчанию ВКЛ; `--no-dedup`):
+при построении плана кадр с тем же `(filename_lower, size,
+quick_content_sig)` — в плане или уже в целевой папке — пропускается
+(`duplicates_skipped` в превью и результате; сигнатура — `identity.rs`,
+size + голова/хвост по 64 КБ).
 Предпросмотр плана в UI показывает папку, начало съёмки, счётчики RAW/Img
 и сводную плашку.
 
@@ -136,6 +156,11 @@ RAW — в `<Год>/<Месяц>/<Дата_съёмки>/Оригиналы/`, 
   сидирование 6 исторических профилей конверсии).
 - Оригиналы регистрируются по `(volume_id, relative_path, size, mtime_ns)`;
   блокированные тома (`UNKNOWN/OFFLINE/IDENTITY_CONFLICT`) останавливают сборку.
+  При включённой защите от дубликатов (`dedup`, `--no-dedup` для выключения)
+  вторая локация того же кадра (совпадение size + capture_time +
+  camera_model + `quick_content_sig`, проверяется по всем локациям
+  существующего фото) привязывается к существующему `photo_id` вместо
+  создания дубля (`duplicates_skipped` в результате и `scan_runs`).
 - В `PHOTO/<Год>/<Месяц>/…` копируются только Img-производные (tmp→verify→rename),
   RAW+JPEG пары связываются в кадры, сессии получают `camera_model` и статус
   полноты (`COMPLETE_FOR_SCANNED_SOURCES` / `PARTIAL`), рядом пишется `session.json`.
@@ -150,11 +175,11 @@ RAW — в `<Год>/<Месяц>/<Дата_съёмки>/Оригиналы/`, 
 | Команда | Ключевые аргументы |
 |---|---|
 | `drives` | — (список томов для пикера) |
-| `scan` | `--source`, `--gap-minutes=90` |
+| `scan` | `--source`, `--gap-minutes=90` (ответ включает `cache_hits`; индекс — `scan_cache` в `.photon_work.sqlite` в корне дерева) |
 | `convert` | `--source`, `--dir` (повторяемый), `--profile=UNIVERSAL`, `--quality`, `--long-edge`, `--use-external-decoder` |
-| `organize` | `--source`, `--target?`, `--gap-minutes=90`, `--plan-only` |
-| `organize-resume` | `--source`, `--target?`, `--gap-minutes=90` |
-| `assemble` | `--source`, `--target`, `--profile=UNIVERSAL`, `--convert-missing`, `--deploy` |
+| `organize` | `--source`, `--target?`, `--gap-minutes=90`, `--plan-only`, `--no-dedup` (выключить защиту от дубликатов), `--move-cross-volume` (удалять источник после проверенного кросс-томного копирования) |
+| `organize-resume` | `--source`, `--target?`, `--gap-minutes=90`, `--move-cross-volume` |
+| `assemble` | `--source`, `--target`, `--profile=UNIVERSAL`, `--convert-missing`, `--deploy`, `--no-dedup` |
 
 Без команды (или `--ui`) поднимается Web UI на `127.0.0.1` (порт `--port`,
 0 = свободный), второй экземпляр отклоняется named-mutex'ом.
@@ -182,7 +207,8 @@ Snapshot задачи (`/api/job/status`) включает: `job_seq`, `kind`, `
 `scan_runs`, `import_jobs`, `operation_journal`, `rename_plans`,
 `discovery_candidates`, `raw_jpeg_associations`, `frames`, `assets`,
 `schema_migrations` + индексы. Журнал работ — отдельный
-`.photon_work.sqlite` в корне источника (конверсии + move-plan).
+`.photon_work.sqlite` в корне источника (конверсии + move-plan +
+`scan_cache` — индекс EXIF скана, см. Стадию 1).
 
 ## 7. Сборка, тесты, запуск (проверено)
 

@@ -37,11 +37,19 @@ rawcon.exe drives
 rawcon.exe scan --source D:\2026
 rawcon.exe convert --source D:\2026 --dir 2026\Отпуск --profile UNIVERSAL
 rawcon.exe organize --source D:\2026 --plan-only
-rawcon.exe organize-resume --source D:\2026
+rawcon.exe organize --source D:\2026 --target E:\Архив            # другой том: копирование с проверкой
+rawcon.exe organize-resume --source D:\2026 --move-cross-volume   # после копирования удалять источник
 rawcon.exe assemble --source D:\2026 --target E:\RawCon --deploy
+rawcon.exe assemble --source D:\2026 --target E:\RawCon --no-dedup
 rawcon.exe bench scan --source D:\2026 --json
 rawcon.exe bench gen --out C:\Temp\benchlib --files 2000 --dirs 200
 ```
+
+Повторные сканы одной папки берутся из индекс-кэша `scan_cache` в
+`.photon_work.sqlite` в корне дерева (поле `cache_hits` в JSON скана;
+прерванный по кнопке «Стоп» скан индекс не прореживает). Защита от
+дубликатов по быстрому отпечатку содержимого включена по умолчанию
+и отключается `--no-dedup` (также чекбоксы на Стадиях 2–3 в Web UI).
 
 ## Python-версия — замороженный справочник
 

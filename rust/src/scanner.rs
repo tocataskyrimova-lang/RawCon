@@ -421,7 +421,7 @@ pub fn scan_light_with(
     gap_minutes: i64,
     opts: ScanOptions<'_>,
 ) -> std::io::Result<ScanResult> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     let root = strip_verbatim(&root.canonicalize()?);
@@ -509,10 +509,14 @@ pub fn scan_light_with(
     let excluded_counter = Arc::new(AtomicUsize::new(0));
     let errors_counter = Arc::new(AtomicUsize::new(0));
     let next_seg = Arc::new(AtomicUsize::new(0));
+    // Set by either phase when the user stops the job: a stopped scan must
+    // not prune the on-disk index (see the cache sync after Phase 2).
+    let stopped = Arc::new(AtomicBool::new(false));
 
     std::thread::scope(|scope| {
         for _ in 0..inv_workers {
             let control = control.clone();
+            let stopped = stopped.clone();
             let candidates_arc = candidates_arc.clone();
             let dirs_counter = dirs_counter.clone();
             let excluded_counter = excluded_counter.clone();
@@ -530,6 +534,7 @@ pub fn scan_light_with(
                 }
                 if let Some(c) = &control {
                     if c.is_stopped() {
+                        stopped.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -545,7 +550,10 @@ pub fn scan_light_with(
                                 excluded_counter.fetch_add(1, Ordering::Relaxed);
                                 true
                             }
-                            InventoryOutcome::Stopped => false,
+                            InventoryOutcome::Stopped => {
+                                stopped.store(true, Ordering::Relaxed);
+                                false
+                            }
                             InventoryOutcome::Skipped => true,
                         }
                     };
@@ -707,6 +715,7 @@ pub fn scan_light_with(
             let collected = collected.clone();
             let cache_hits = cache_hits.clone();
             let cache_rows = cache_rows.clone();
+            let stopped = stopped.clone();
             let scan_cache_ref = &scan_cache;
             let candidates_ref = &candidates;
             scope.spawn(move || loop {
@@ -716,10 +725,12 @@ pub fn scan_light_with(
                 }
                 if let Some(c) = &control {
                     if c.is_stopped() {
+                        stopped.store(true, Ordering::Relaxed);
                         break;
                     }
                     c.wait_if_paused();
                     if c.is_stopped() {
+                        stopped.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -818,11 +829,16 @@ pub fn scan_light_with(
     // Refresh the on-disk index: upsert everything Phase 2 actually read
     // (all of it on a force rescan), prune files gone from the tree.
     // Best-effort — a locked journal must not fail a completed scan.
+    // Pruning is skipped on a stopped scan: the candidate list is then
+    // incomplete and pruning would wipe index rows for the unscanned
+    // remainder of the disk (upserts of fully-read files stay safe).
     if let Some(j) = &cache_journal {
         let rows = std::mem::take(&mut *cache_rows.lock().unwrap());
         let _ = j.upsert_scan_cache(&rows);
-        let keep: HashSet<String> = candidates.iter().map(|c| c.rel_path.clone()).collect();
-        let _ = j.delete_scan_cache_missing(&keep);
+        if !stopped.load(Ordering::Relaxed) {
+            let keep: HashSet<String> = candidates.iter().map(|c| c.rel_path.clone()).collect();
+            let _ = j.delete_scan_cache_missing(&keep);
+        }
     }
     let mut files = collected.lock().unwrap().clone();
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -1071,6 +1087,64 @@ mod tests {
         )
         .expect("no-index scan");
         assert_eq!(no_index.cache_hits, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopped_scan_does_not_prune_scan_index() {
+        let dir = std::env::temp_dir().join(format!("rawcon-scanstop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("a");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("DSC0001.ARW"), b"II*\x00\x08\x00\x00\x00").unwrap();
+        // Populate the index with a normal scan.
+        let first = scan_light_with(&dir, 90, ScanOptions::default()).expect("first scan");
+        assert_eq!(first.files.len(), 1);
+        // Plant a stale row for a file that is not on disk any more: a
+        // completed scan would prune it; a stopped one must not.
+        {
+            let j = crate::journal::WorkJournal::open(&crate::journal::work_journal_path(&dir))
+                .unwrap();
+            j.upsert_scan_cache(&[crate::journal::CachedScanRow {
+                rel_path: "gone/OLD.ARW".into(),
+                size: 10,
+                mtime_ns: 1,
+                is_raw: true,
+                rejected: false,
+                make: None,
+                model: None,
+                serial: None,
+                lens: None,
+                capture_time: None,
+                capture_source: None,
+                capture_confidence: None,
+                iso: None,
+                exposure_time: None,
+                f_number: None,
+                orientation: 1,
+            }])
+            .unwrap();
+        }
+        let control = crate::job::JobControl::new();
+        control.request_stop();
+        let stopped_scan = scan_light_with(
+            &dir,
+            90,
+            ScanOptions {
+                control: Some(control),
+                ..Default::default()
+            },
+        )
+        .expect("stopped scan still returns Ok");
+        assert!(stopped_scan.files.is_empty());
+        let j =
+            crate::journal::WorkJournal::open(&crate::journal::work_journal_path(&dir)).unwrap();
+        let cache = j.load_scan_cache().unwrap();
+        assert!(
+            cache.contains_key("gone/OLD.ARW"),
+            "stopped scan must not prune the index: {cache:?}"
+        );
+        assert!(cache.contains_key("a/DSC0001.ARW"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

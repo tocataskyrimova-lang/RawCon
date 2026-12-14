@@ -324,8 +324,21 @@ impl Organizer {
                 )
             })
             .unwrap_or_else(|| source_root.clone());
-        let journal = WorkJournal::open(&work_journal_path(&source_root))
-            .map_err(|e| format!("cannot open work journal: {e}"))?;
+        // The journal normally lives on the source disk next to the files.
+        // If that volume is read-only (e.g. an SD card), fall back to a
+        // journal in the target root — plan/execution state only needs
+        // *a* writable home, and resume still finds it via this Organizer.
+        let journal = match WorkJournal::open(&work_journal_path(&source_root)) {
+            Ok(j) => j,
+            Err(src_err) if target_root != source_root => {
+                WorkJournal::open(&work_journal_path(&target_root)).map_err(|tgt_err| {
+                    format!(
+                        "cannot open work journal in source ({src_err}) or target ({tgt_err}): {tgt_err}"
+                    )
+                })?
+            }
+            Err(e) => return Err(format!("cannot open work journal: {e}")),
+        };
         Ok(Self {
             source_root,
             target_root,

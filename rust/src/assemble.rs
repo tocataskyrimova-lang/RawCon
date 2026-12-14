@@ -812,19 +812,31 @@ pub fn assemble(
                         .map_err(|e| e.to_string())?;
                     let mut found: Option<String> = None;
                     for eid in &existing_ids {
-                        let loc: Option<(String, String)> = conn
-                            .query_row(
-                                "SELECT v.mount_point, ol.relative_path FROM original_locations ol JOIN volumes v ON v.volume_id=ol.volume_id WHERE ol.photo_id=?1 LIMIT 1",
-                                params![eid],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
-                            )
-                            .optional()
-                            .map_err(|e| e.to_string())?;
-                        if let Some((mount, rel)) = loc {
-                            let p = Path::new(&mount).join(&rel);
-                            if p.exists()
-                                && crate::identity::quick_content_sig(&p, c.file.size) == sig
-                            {
+                        // Check *all* locations of the existing photo: the
+                        // first row may point at a volume that is offline
+                        // right now while a later copy is present on disk.
+                        let locs: Vec<(String, String)> = {
+                            let mut stmt = conn
+                                .prepare(
+                                    "SELECT v.mount_point, ol.relative_path FROM original_locations ol JOIN volumes v ON v.volume_id=ol.volume_id WHERE ol.photo_id=?1",
+                                )
+                                .map_err(|e| e.to_string())?;
+                            let rows = stmt
+                                .query_map(params![eid], |r| {
+                                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                                })
+                                .map_err(|e| e.to_string())?
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|e| e.to_string())?;
+                            drop(stmt);
+                            rows
+                        };
+                        for (mount, rel) in &locs {
+                            let p = Path::new(mount).join(rel);
+                            if !p.exists() {
+                                continue;
+                            }
+                            if crate::identity::quick_content_sig(&p, c.file.size) == sig {
                                 found = Some(eid.clone());
                                 break;
                             }
