@@ -486,6 +486,7 @@ function renderConvertResult(r) {
     ["Low-res превью (<2000px)", r.low_res_previews ?? 0],
     ["Ошибок", r.errors ?? 0],
   ];
+  if (r.developed) rows.splice(1, 0, ["Проявлено из RAW (полное разрешение)", r.developed]);
   if (r.stopped) rows.push(["Остановлено", "да"]);
   if (r.profile_note) rows.push(["Примечание профиля", r.profile_note]);
   const box = $("convertResult");

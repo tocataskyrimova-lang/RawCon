@@ -1,9 +1,13 @@
 //! Stage-1 conversion: selected files -> `<dir>/Img/<stem>.<ext>`, resumable
 //! via the work journal, atomic tmp->verify->rename.
 //!
-//! Rust v1 scope: JPEG output profiles only; RAW is converted from its
-//! embedded JPEG preview (TIFF JPEGInterchangeFormat). Full RAW development
-//! (LibRaw parity) and JXL/AVIF encoding are explicit unsupported errors.
+//! RAW handling: full development from sensor data is the default path —
+//! native pure-Rust developer (`rawler`: demosaic, camera WB, color matrix,
+//! sRGB) or an optional external decoder (`dcraw_emu`/`darktable-cli` next
+//! to the exe when explicitly requested), followed by percentile auto-levels.
+//! The embedded JPEG preview is only a fallback (and the whole point of the
+//! INSTANT profile, mirroring Python `embedded_only`). JPEG output profiles
+//! only; JXL/AVIF encoding is not available in the Rust build.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -25,6 +29,9 @@ pub struct Profile {
     pub quality: u8,
     pub long_edge: Option<u32>,
     pub note: &'static str,
+    /// INSTANT only (Python parity): extract the embedded JPEG preview
+    /// instead of developing the RAW sensor data.
+    pub embedded_only: bool,
 }
 
 pub fn spec_for(
@@ -33,8 +40,8 @@ pub fn spec_for(
     long_edge: Option<u32>,
 ) -> Result<Profile, String> {
     let base = match profile_id {
-        "UNIVERSAL" => Profile { id: "UNIVERSAL".into(), ext: "jpg", quality: 85, long_edge: Some(2560), note: "" },
-        "QUALITY" => Profile { id: "QUALITY".into(), ext: "jpg", quality: 90, long_edge: Some(2560), note: "" },
+        "UNIVERSAL" => Profile { id: "UNIVERSAL".into(), ext: "jpg", quality: 85, long_edge: Some(2560), note: "", embedded_only: false },
+        "QUALITY" => Profile { id: "QUALITY".into(), ext: "jpg", quality: 90, long_edge: Some(2560), note: "", embedded_only: false },
         // JXL encoder is not available in the Rust build: BALANCED/COMPACT
         // fall back to high-quality JPEG instead of failing the CLI default.
         "BALANCED" | "COMPACT" => Profile {
@@ -43,11 +50,12 @@ pub fn spec_for(
             quality: 90,
             long_edge: Some(2560),
             note: "JPEG fallback q90 (JXL encoder not available in Rust build)",
+            embedded_only: false,
         },
         "ALTERNATIVE" => {
             return Err("profile ALTERNATIVE (AVIF) is not supported by the Rust v1 converter; use UNIVERSAL/QUALITY (JPEG)".into())
         }
-        "INSTANT" => Profile { id: "INSTANT".into(), ext: "jpg", quality: 92, long_edge: None, note: "" },
+        "INSTANT" => Profile { id: "INSTANT".into(), ext: "jpg", quality: 92, long_edge: None, note: "", embedded_only: true },
         other => return Err(format!("Unknown profile: {other}")),
     };
     Ok(Profile {
@@ -174,6 +182,9 @@ pub struct ConvertStats {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub low_res_previews: usize,
+    /// Files fully developed from RAW sensor data (native or external
+    /// decoder) as opposed to extracted embedded previews / plain rasters.
+    pub developed: usize,
     pub stopped: bool,
     pub external_decoder_used: bool,
     pub profile_note: String,
@@ -280,6 +291,116 @@ fn decode_with_external(src: &Path, exe: &Path) -> Option<DynamicImage> {
     None
 }
 
+/// Concurrency cap for native RAW development. The f32 intermediate of a
+/// 24 MP sensor frame is a few hundred MB, so letting all 8 conversion
+/// workers develop at once can exhaust memory; 2 permits bound the peak
+/// while still overlapping decode/demosaic work.
+struct DevelopLimiter {
+    permits: std::sync::Mutex<usize>,
+    returned: std::sync::Condvar,
+}
+
+static DEVELOP_LIMITER: std::sync::OnceLock<DevelopLimiter> = std::sync::OnceLock::new();
+
+struct DevelopPermit<'a> {
+    limiter: &'a DevelopLimiter,
+}
+
+impl Drop for DevelopPermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut n) = self.limiter.permits.lock() {
+            *n += 1;
+            self.limiter.returned.notify_one();
+        }
+    }
+}
+
+fn acquire_develop_permit() -> DevelopPermit<'static> {
+    let limiter = DEVELOP_LIMITER.get_or_init(|| DevelopLimiter {
+        permits: std::sync::Mutex::new(2),
+        returned: std::sync::Condvar::new(),
+    });
+    let mut n = limiter.permits.lock().unwrap();
+    while *n == 0 {
+        n = limiter.returned.wait(n).unwrap();
+    }
+    *n -= 1;
+    DevelopPermit { limiter }
+}
+
+/// Percentile auto-levels: stretch luminance so the 0.5th percentile maps
+/// to black and the 99.5th to white. One linked LUT for all channels, so
+/// the developed white balance is preserved (no per-channel clipping).
+/// Skipped when the usable range is tiny (flat/failed frame).
+fn auto_levels(img: &mut image::ImageBuffer<image::Rgb<u8>, Vec<u8>>) {
+    let mut hist = [0u64; 256];
+    for p in img.pixels() {
+        let [r, g, b] = p.0;
+        let y = ((r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000) as usize;
+        hist[y.min(255)] += 1;
+    }
+    let total: u64 = hist.iter().sum();
+    if total == 0 {
+        return;
+    }
+    let lo_cut = total / 200; // 0.5%
+    let hi_cut = total - total / 200; // 99.5%
+                                      // Percentile points: first bin whose cumulative count crosses the cut.
+                                      // (Taking the *last* bin at/below the cut breaks on flat images, where
+                                      // trailing empty bins keep satisfying `cum <= hi_cut`.)
+    let (mut black, mut white) = (None::<usize>, None::<usize>);
+    let mut cum = 0u64;
+    for (i, &c) in hist.iter().enumerate() {
+        cum += c;
+        if black.is_none() && cum > lo_cut {
+            black = Some(i);
+        }
+        if white.is_none() && cum >= hi_cut {
+            white = Some(i);
+        }
+    }
+    let (black, white) = (black.unwrap_or(0), white.unwrap_or(255));
+    if white <= black || white - black < 16 {
+        return;
+    }
+    let lut: [u8; 256] = std::array::from_fn(|v| {
+        if v <= black {
+            0
+        } else if v >= white {
+            255
+        } else {
+            ((v - black) * 255 / (white - black)) as u8
+        }
+    });
+    for p in img.pixels_mut() {
+        p.0 = [
+            lut[p.0[0] as usize],
+            lut[p.0[1] as usize],
+            lut[p.0[2] as usize],
+        ];
+    }
+}
+
+/// Full native RAW development via `rawler` (demosaic, camera white
+/// balance, color-matrix calibration, sRGB) + percentile auto-levels —
+/// the Rust counterpart of the Python reference `LibRawEngine::develop_rgb`
+/// (rawpy/AHD/camera-WB/sRGB). Returns None on any decode failure so the
+/// caller can fall back to the embedded preview; panics inside rawler
+/// (unsupported cameras hit `todo!()` paths) are caught the same way.
+fn develop_raw_native(src: &Path) -> Option<DynamicImage> {
+    let _permit = acquire_develop_permit();
+    let developed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let raw = rawler::decode_file(src).ok()?;
+        let dev = rawler::imgop::develop::RawDevelop::default();
+        let inter = dev.develop_intermediate(&raw).ok()?;
+        inter.to_dynamic_image()
+    }));
+    let img = developed.ok()??;
+    let mut rgb = img.to_rgb8();
+    auto_levels(&mut rgb);
+    Some(DynamicImage::ImageRgb8(rgb))
+}
+
 fn out_dir_for(src: &Path) -> PathBuf {
     src.parent().unwrap_or(Path::new(".")).join("Img")
 }
@@ -310,29 +431,45 @@ fn resize_long_edge(img: DynamicImage, long_edge: Option<u32>) -> DynamicImage {
     img.resize(nw, nh, FilterType::Lanczos3)
 }
 
+/// Decode one source file. Returns `(image, developed)` where `developed`
+/// means the pixels came from full RAW development (external decoder or
+/// native `rawler` + auto-levels), not from an embedded preview or a
+/// plain raster decode.
 fn decode_source(
     src: &Path,
     meta: &exif::Meta,
     external: Option<&Path>,
-) -> Result<DynamicImage, String> {
+    embedded_only: bool,
+) -> Result<(DynamicImage, bool), String> {
     let ext = src
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
         .unwrap_or_default();
     let _ = meta;
     if RAW_EXTS.contains(&ext.as_str()) {
-        if let Some(exe) = external {
-            if let Some(img) = decode_with_external(src, exe) {
-                return Ok(img);
+        if !embedded_only {
+            if let Some(exe) = external {
+                if let Some(img) = decode_with_external(src, exe) {
+                    let mut rgb = img.to_rgb8();
+                    auto_levels(&mut rgb);
+                    return Ok((DynamicImage::ImageRgb8(rgb), true));
+                }
+                // fall through to native development on external failure
             }
-            // fall through to embedded preview on external failure
+            if let Some(img) = develop_raw_native(src) {
+                return Ok((img, true));
+            }
+            // fall through to embedded preview when no developer can
+            // handle this file (unsupported camera/format)
         }
         let bytes = exif::extract_embedded_jpeg(src).ok_or_else(|| {
-            "no embedded JPEG preview in RAW (Rust v1 has no RAW developer yet)".to_string()
+            "no embedded JPEG preview in RAW and native development failed".to_string()
         })?;
-        return image::load_from_memory(&bytes).map_err(|e| e.to_string());
+        let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+        return Ok((img, false));
     }
-    image::open(src).map_err(|e| e.to_string())
+    let img = image::open(src).map_err(|e| e.to_string())?;
+    Ok((img, false))
 }
 
 #[cfg(test)] // no-control convenience wrapper, used only by unit tests
@@ -492,6 +629,7 @@ pub fn convert_files_ctrl(
 
     struct Counters {
         converted: AtomicUsize,
+        developed: AtomicUsize,
         errors: AtomicUsize,
         bytes_in: AtomicUsize,
         bytes_out: AtomicUsize,
@@ -502,6 +640,7 @@ pub fn convert_files_ctrl(
     }
     let counters = Arc::new(Counters {
         converted: AtomicUsize::new(0),
+        developed: AtomicUsize::new(0),
         errors: AtomicUsize::new(0),
         bytes_in: AtomicUsize::new(0),
         bytes_out: AtomicUsize::new(0),
@@ -578,10 +717,15 @@ pub fn convert_files_ctrl(
                     c.set_current(&tasks_ref[idx].src.to_string_lossy());
                 }
                 let task = &tasks_ref[idx];
-                let result = (|| -> Result<(u64, bool), String> {
+                let result = (|| -> Result<(u64, bool, bool), String> {
                     let t_stage = Instant::now();
                     let meta = exif::extract_metadata(&task.src);
-                    let decoded = decode_source(&task.src, &meta, external.as_deref())?;
+                    let (decoded, developed) = decode_source(
+                        &task.src,
+                        &meta,
+                        external.as_deref(),
+                        profile.embedded_only,
+                    )?;
                     let (dw, dh) = decoded.dimensions();
                     let src_ext = task
                         .src
@@ -667,7 +811,7 @@ pub fn convert_files_ctrl(
                                 profile_id: sig_ref.clone(),
                                 output_rel_path: out_rel,
                             });
-                            Ok((out_size, low_res))
+                            Ok((out_size, low_res, developed))
                         }
                         Err(e) => {
                             let _ = std::fs::remove_file(&tmp);
@@ -696,8 +840,11 @@ pub fn convert_files_ctrl(
                     out
                 })();
                 match result {
-                    Ok((out_size, low_res)) => {
+                    Ok((out_size, low_res, developed)) => {
                         counters.converted.fetch_add(1, Ordering::Relaxed);
+                        if developed {
+                            counters.developed.fetch_add(1, Ordering::Relaxed);
+                        }
                         counters
                             .bytes_in
                             .fetch_add(task.size as usize, Ordering::Relaxed);
@@ -739,6 +886,7 @@ pub fn convert_files_ctrl(
     let _ = journal_writer.join();
 
     stats.converted = counters.converted.load(Ordering::Relaxed);
+    stats.developed = counters.developed.load(Ordering::Relaxed);
     stats.errors += counters.errors.load(Ordering::Relaxed);
     stats.bytes_in += counters.bytes_in.load(Ordering::Relaxed) as u64;
     stats.bytes_out += counters.bytes_out.load(Ordering::Relaxed) as u64;
@@ -797,6 +945,41 @@ mod tests {
     }
 
     #[test]
+    fn auto_levels_stretches_and_preserves_gray() {
+        // Half the pixels dark (40), half bright (200), gray in both halves.
+        let mut img = image::RgbImage::new(100, 100);
+        for (i, p) in img.pixels_mut().enumerate() {
+            let v = if i % 2 == 0 { 40 } else { 200 };
+            *p = image::Rgb([v, v, v]);
+        }
+        auto_levels(&mut img);
+        let vals: Vec<u8> = img.pixels().map(|p| p.0[0]).collect();
+        assert!(
+            vals.iter().all(|&v| v <= 2 || v == 255),
+            "stretched: {vals:?}"
+        );
+        assert!(
+            img.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]),
+            "linked LUT keeps gray neutral"
+        );
+    }
+
+    #[test]
+    fn auto_levels_skips_uniform_image() {
+        let mut img = image::RgbImage::from_pixel(8, 8, image::Rgb([128, 128, 128]));
+        auto_levels(&mut img);
+        assert!(img.pixels().all(|p| p.0 == [128, 128, 128]));
+    }
+
+    #[test]
+    fn native_develop_rejects_fake_arw_without_panicking() {
+        let root = temp_root("fakearw");
+        let arw = fake_arw_with_preview(&root, &jpeg_bytes(16, 12));
+        assert!(develop_raw_native(&arw).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn orientation_rotation_dims() {
         let img = DynamicImage::new_rgb8(4, 2);
         let rotated = correct_orientation(img, 6);
@@ -837,6 +1020,9 @@ mod tests {
             convert_files(&root, &[arw, src_jpg.clone()], &spec, &journal, None).expect("convert");
         assert_eq!(stats.converted, 2, "{stats:?}");
         assert_eq!(stats.low_res_previews, 1, "{stats:?}");
+        // Fake ARW has no developable sensor data: rawler must fail soft
+        // into the embedded-preview fallback, not count as developed.
+        assert_eq!(stats.developed, 0, "{stats:?}");
 
         let out_jpg = srcdir.join("Img").join("IMG001.jpg");
         let out_bytes = std::fs::read(&out_jpg).unwrap();

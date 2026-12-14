@@ -104,6 +104,7 @@ pub(crate) fn handle_convert(
             "bytes_in": stats.bytes_in,
             "bytes_out": stats.bytes_out,
             "low_res_previews": stats.low_res_previews,
+            "developed": stats.developed,
             "profile_note": stats.profile_note,
             "stopped": stats.stopped,
             "external_decoder_used": stats.external_decoder_used,
